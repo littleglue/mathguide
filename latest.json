@@ -1,0 +1,11 @@
+{
+  "version": "1.1.0",
+  "published_at": "2026-12-03T12:47:47Z",
+  "url": "https://github.com/littleglue/mathguide/releases/download/v1.1.0/AI%E6%95%B0%E5%AD%A6%E5%8A%A9%E6%89%8B.exe",
+  "sha256": "3897843082d7f7fc20ec5abacf892928548386cb5d3227eaf434807e9ef4ab5c",
+  "size": 15475145,
+  "notes": "AI 数学助手 v1.1.0\n\n- 构建时间：2026-12-03 20:47\n- SHA256：3897843082d7f7fc20ec5abacf892928548386cb5d3227eaf434807e9ef4ab5c\n- 自动更新：客户端启动时检查此 Release，校验通过后替换程序本体。",
+  "min_version": "1.0.0",
+  "force": false,
+  "prerelease": false
+}
