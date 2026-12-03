@@ -1,0 +1,39 @@
+# ---- Python -------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# ---- PyInstaller build output ------------------------------------------
+dist/
+build/_work/
+*.spec.bak
+
+# ---- Local data / secrets ----------------------------------------------
+data/
+*.db
+*.db-wal
+*.db-shm
+config.json
+update_state.json
+*.log
+.env
+.token
+token.txt
+
+# ---- Update staging leftovers ------------------------------------------
+apply_update.bat
+apply_update.log
+new-AI数学助手.exe
+*.old
+*.part
+
+# ---- OS / editor --------------------------------------------------------
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/

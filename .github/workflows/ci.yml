@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Offline test suite
+        env:
+          PYTHONPATH: src
+        run: python tests/run_tests.py
+
+      - name: Build executable (smoke)
+        run: |
+          python -m PyInstaller --noconfirm --distpath dist --workpath build/_work build/mathguide.spec
+
+      - name: Package self-test
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "dist\AI数学助手.exe"
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -PassThru
+          $p.WaitForExit(60000) | Out-Null
+          Get-Content "$env:TEMP\mathguide-selftest.txt" -Encoding UTF8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI数学助手-${{ github.sha }}
+          path: dist/AI数学助手.exe
+          if-no-files-found: error
