@@ -58,6 +58,62 @@ FUNCTIONS = {
     "Pr", "mod", "bmod",
 }
 
+# AMS symbols that used to leak as bare command names ("bigcap", "bigcup", …).
+SYMBOLS.update({
+    "bigcap": "⋂", "bigcup": "⋃", "bigoplus": "⨁", "bigotimes": "⨂",
+    "bigodot": "⨀", "bigvee": "⋁", "bigwedge": "⋀", "bigsqcup": "⨆",
+    "biguplus": "⨄", "coprod": "∐", "amalg": "⨿", "wr": "≀",
+    "diamond": "⋄", "square": "□", "blacksquare": "■", "checkmark": "✓",
+    "lVert": "‖", "rVert": "‖", "lvert": "|", "rvert": "|",
+    "lAngle": "⟪", "rAngle": "⟫", "langle": "⟨", "rangle": "⟩",
+    "leqslant": "⩽", "geqslant": "⩾", "leqq": "≦", "geqq": "≧",
+    "lneqq": "≨", "gneqq": "≩", "lneq": "⪇", "gneq": "⪈",
+    "lesssim": "≲", "gtrsim": "≳", "lessgtr": "≶", "gtrless": "≷",
+    "prec": "≺", "succ": "≻", "preceq": "≼", "succeq": "≽",
+    "asymp": "≍", "doteq": "≐", "fallingdotseq": "≒", "risingdotseq": "≓",
+    "eqcirc": "≖", "circeq": "≗", "bumpeq": "≏", "Bumpeq": "≎",
+    "subsetneq": "⊊", "supsetneq": "⊋", "nsubseteq": "⊈", "nsupseteq": "⊉",
+    "Subset": "⋐", "Supset": "⋑", "Join": "⋈", "bowtie": "⋈",
+    "nmid": "∤", "nparallel": "∦", "nleq": "≰", "ngeq": "≱",
+    "nless": "≮", "ngtr": "≯", "nsim": "≁", "ncong": "≇", "nequiv": "≢",
+    "setminus": "∖", "smallsetminus": "∖", "backslash": "∖",
+    "sphericalangle": "∢", "measuredangle": "∡", "mho": "℧", "eth": "ð",
+    "hslash": "ℏ", "imath": "ı", "jmath": "ȷ",
+    "diagup": "╱", "diagdown": "╲", "vartriangle": "△", "triangledown": "▽",
+    "triangleleft": "◁", "triangleright": "▷", "square": "□",
+    "because": "∵", "therefore": "∴", "eqslantless": "⪕", "eqslantgtr": "⪖",
+    "lg": "lg", "arccot": "arccot", "coth": "coth", "sech": "sech",
+    "csch": "csch", "ulcorner": "⌜", "urcorner": "⌝", "llcorner": "⌞",
+    "lrcorner": "⌟", "S": "§", "P": "¶", "copyright": "©",
+    "xrightarrow": "→", "xleftarrow": "←", "xRightarrow": "⇒",
+    "xLeftarrow": "⇐", "xleftrightarrow": "↔", "xLeftrightarrow": "⇔",
+    "hookrightarrow": "↪", "hookleftarrow": "↩", "twoheadrightarrow": "↠",
+    "rightsquigarrow": "⇝", "leadsto": "⇝", "nrightarrow": "↛",
+    "nRightarrow": "⇏", "curvearrowright": "↷", "curvearrowleft": "↶",
+    "circlearrowright": "↻", "circlearrowleft": "↺", "looparrowright": "↬",
+    "Rrightarrow": "⇛", "Lleftarrow": "⇚", "multimap": "⊸",
+    "intercal": "⊺", "smallfrown": "⌢", "smallsmile": "⌣",
+    "vartriangleleft": "⊲", "vartriangleright": "⊳", "ntriangleleft": "⋪",
+    "ntriangleright": "⋫", "boxplus": "⊞", "boxminus": "⊟", "boxtimes": "⊠",
+    "boxdot": "⊡", "divideontimes": "⋇", "ltimes": "⋉", "rtimes": "⋊",
+    "leftthreetimes": "⋋", "rightthreetimes": "⋌", "curlywedge": "⋏",
+    "curlyvee": "⋎", "pitchfork": "⋔", "therefore": "∴",
+})
+
+# \not followed by one of these renders the "slashed" symbol.
+_NEGATED = {
+    "=": "≠", "∈": "∉", "∋": "∌", "⊂": "⊄", "⊃": "⊅", "≤": "≰",
+    "≥": "≱", "⊆": "⊈", "⊇": "⊉", "≡": "≢", "∼": "≁", "≈": "≉",
+    "∥": "∦", "⊢": "⊬", "⊨": "⊭", "<": "≮", ">": "≯", "≺": "⊀",
+    "≻": "⊁", "∣": "∤", "⊑": "⋢", "⊒": "⋣",
+}
+
+# Arrows that take a label: ``\xrightarrow{f}`` -> ``→ f``.
+_XARROWS = {
+    "xrightarrow": "→", "xleftarrow": "←", "xRightarrow": "⇒",
+    "xLeftarrow": "⇐", "xleftrightarrow": "↔", "xLeftrightarrow": "⇔",
+}
+
 SPACING = {
     ",": " ", ";": " ", ":": " ", "!": "", " ": " ", "quad": "  ",
     "qquad": "    ", "enspace": " ", "thinspace": " ", "hspace": "",
@@ -262,6 +318,39 @@ class Parser:
                     self.i = end + 1
             body = self.parse_group_arg()
             return Sqrt(body, index)
+        if name == "not":
+            # ``\not\in`` / ``\not=`` -> the slashed symbol.
+            self.skip_ws()
+            if self.peek() == "\\":
+                save = self.i
+                node = self.parse_command()
+                text = node.text if isinstance(node, Atom) else ""
+                if text in _NEGATED:
+                    return Atom(_NEGATED[text])
+                if text:
+                    return Atom(_NEGATED["="] + text)
+                self.i = save
+                return Atom("≠")
+            ch = self.peek()
+            if ch:
+                self.i += 1
+                return Atom(_NEGATED.get(ch, "≠" + ch))
+            return Atom("≠")
+        if name == "operatorname":
+            # ``\operatorname*{arg max}`` must not leak the star.
+            if self.peek() == "*":
+                self.i += 1
+            return self.parse_group_arg()
+        if name in ("overset", "stackrel", "underset"):
+            top = self.parse_group_arg()
+            bottom = self.parse_group_arg(required=True)
+            if name == "underset":
+                return Seq([bottom, Atom("("), Atom(_render(top)), Atom(")")])
+            return Seq([bottom, Atom("("), Atom(_render(top)), Atom(")")])
+        if name in _XARROWS:
+            label = self.parse_group_arg()
+            body = _render(label)
+            return Seq([Atom(_XARROWS[name]), Atom(" "), Atom(body)] if body else [Atom(_XARROWS[name])])
         if name in ACCENTS:
             body = self.parse_group_arg()
             return Seq([body, Atom(ACCENTS[name])])
@@ -463,7 +552,8 @@ def _script_text(text: str, table: dict[str, str], marker: str) -> str:
         return "".join(table[ch] for ch in text)
     if text.replace("-", "").isdigit() and len(text) <= 3:
         return "".join(table.get(ch, ch) for ch in text)
-    return f"{marker}({text})"
+    # Fall back to the familiar LaTeX form: x^{n+1}, A_{ij}.
+    return f"{marker}{{{text}}}"
 
 
 def render_math(src: str) -> str:
@@ -479,5 +569,8 @@ def render_math(src: str) -> str:
 
     text = re.sub(r"[ \t]{2,}", " ", text)
     text = re.sub(r" *\n *", "\n", text)
+    # Relations and operators read better without surrounding spaces
+    # ("n≥ 1" -> "n≥1", "a = b" -> "a=b").
+    text = re.sub(r"[ \t]*([=≈≠≤≥<>⇒⇔⇐→←↔±∓×·÷∈∉⊂⊆∪∩])[ \t]*", r"\1", text)
     text = re.sub(r"\s+([,.;:，。；：])", r"\1", text)
     return text.strip()

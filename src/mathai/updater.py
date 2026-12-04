@@ -511,7 +511,8 @@ class UpdateController:
         self.progress = (0, 0)
         self.last_error = ""
 
-    def check_async(self, manifest_url: str, *, current: str = "", force: bool = False) -> None:
+    def check_async(self, manifest_url: str, *, current: str = "", force: bool = False,
+                    use_cache: bool = True) -> None:
         if self.state in ("checking", "downloading"):
             return
         self.state = "checking"
@@ -520,7 +521,8 @@ class UpdateController:
         def work() -> None:
             try:
                 info = check_for_update(
-                    manifest_url, current=current or __version__, force=force
+                    manifest_url, current=current or __version__, force=force,
+                    use_cache=use_cache,
                 )
                 self.info = info
                 self.state = "available" if info else "up-to-date"

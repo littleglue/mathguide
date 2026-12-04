@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
 from .config import db_path
+from .statements import block_to_fields, problem_fingerprint
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DIFFICULTIES = ("基础", "进阶", "竞赛", "考研")
 MASTERIES = ("未掌握", "复习中", "已掌握")
@@ -121,6 +122,12 @@ class Problem:
     session_id: int | None = None
     created_at: str = ""
     updated_at: str = ""
+    # v1.2.0: 原题 / 变式 / 练习, link to the source problem, origin index.
+    kind: str = "原题"
+    parent_id: int | None = None
+    fingerprint: str = ""
+    origin: str = ""
+    message_id: int | None = None
 
 
 @dataclass
@@ -180,6 +187,11 @@ CREATE TABLE IF NOT EXISTS problems (
     source      TEXT DEFAULT '对话',
     starred     INTEGER DEFAULT 0,
     session_id  INTEGER,
+    kind        TEXT DEFAULT '原题',
+    parent_id   INTEGER,
+    fingerprint TEXT DEFAULT '',
+    origin      TEXT DEFAULT '',
+    message_id  INTEGER,
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
@@ -294,12 +306,7 @@ class Store:
             self.fts_enabled = True
         except sqlite3.OperationalError:
             self.fts_enabled = False
-        row = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        if row is None:
-            con.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
+        self._migrate(con)
         con.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('app_updated_at', ?)", (_now(),)
         )
@@ -311,6 +318,41 @@ class Store:
                 SEED_TAXONOMY,
             )
             con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('taxonomy_seeded', '1')")
+        con.commit()
+
+    def _migrate(self, con: sqlite3.Connection) -> None:
+        """Additive upgrades: new columns + fingerprint backfill (v1 -> v2).
+
+        ``ALTER TABLE ... ADD COLUMN`` is idempotent for our purposes: the
+        "duplicate column" error is simply ignored, so this also repairs a DB
+        whose ``schema_version`` row went missing.
+        """
+        for column, ddl in (
+            ("kind", "TEXT DEFAULT '原题'"),
+            ("parent_id", "INTEGER"),
+            ("fingerprint", "TEXT DEFAULT ''"),
+            ("origin", "TEXT DEFAULT ''"),
+            ("message_id", "INTEGER"),
+        ):
+            try:
+                con.execute(f"ALTER TABLE problems ADD COLUMN {column} {ddl}")
+            except sqlite3.OperationalError:
+                pass
+        con.execute("CREATE INDEX IF NOT EXISTS idx_problems_fp ON problems(fingerprint)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_problems_parent ON problems(parent_id)")
+        rows = con.execute(
+            "SELECT id, statement, title FROM problems WHERE COALESCE(fingerprint, '') = ''"
+        ).fetchall()
+        for problem_id, statement, title in rows:
+            fingerprint = problem_fingerprint(statement or title or "")
+            if fingerprint:
+                con.execute(
+                    "UPDATE problems SET fingerprint=? WHERE id=?", (fingerprint, problem_id)
+                )
+        con.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
         con.commit()
 
     # ------------------------------------------------------------ sessions
@@ -386,6 +428,38 @@ class Store:
             (session_id,),
         ).fetchone()
         return Session(**dict(row)) if row else None
+
+    def search_sessions(self, keyword: str, limit: int = 200) -> list[tuple[Session, int]]:
+        """Conversation index: match titles *or* message content.
+
+        Returns ``[(session, hits)]``; ``hits`` counts matching messages (a title
+        match counts as one hit) so the sidebar can show "命中 N".
+        """
+        keyword = (keyword or "").strip()
+        if not keyword:
+            return [(session, 0) for session in self.list_sessions(limit)]
+        like = f"%{keyword}%"
+        rows = self._conn().execute(
+            """SELECT s.id, s.title, s.created_at, s.updated_at,
+                      (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+                          AS message_count,
+                      (SELECT COUNT(*) FROM messages m
+                         WHERE m.session_id = s.id AND m.content LIKE ?) AS hits,
+                      CASE WHEN s.title LIKE ? THEN 1 ELSE 0 END AS title_hit
+               FROM sessions s
+               WHERE s.title LIKE ?
+                  OR EXISTS (SELECT 1 FROM messages m
+                               WHERE m.session_id = s.id AND m.content LIKE ?)
+               ORDER BY s.updated_at DESC, s.id DESC LIMIT ?""",
+            (like, like, like, like, limit),
+        ).fetchall()
+        results: list[tuple[Session, int]] = []
+        for row in rows:
+            data = dict(row)
+            hits = int(data.pop("hits") or 0)
+            title_hit = int(data.pop("title_hit") or 0)
+            results.append((Session(**data), max(hits, title_hit)))
+        return results
 
     # ------------------------------------------------------------ messages
     def add_message(
@@ -464,17 +538,23 @@ class Store:
         return [self._row_to_message(r) for r in rows]
 
     # ------------------------------------------------------------ problems
+    PROBLEM_FIELDS = {
+        "title", "statement", "answer", "solution", "category", "ptype",
+        "difficulty", "method", "tags", "note", "mastery", "source",
+        "starred", "session_id", "kind", "parent_id", "fingerprint",
+        "origin", "message_id",
+    }
+
     def add_problem(self, **fields: Any) -> int:
         now = _now()
-        allowed = {
-            "title", "statement", "answer", "solution", "category", "ptype",
-            "difficulty", "method", "tags", "note", "mastery", "source",
-            "starred", "session_id",
-        }
-        data = {k: v for k, v in fields.items() if k in allowed}
+        data = {k: v for k, v in fields.items() if k in self.PROBLEM_FIELDS}
         data.setdefault("title", "未命名题目")
         if isinstance(data.get("tags"), (list, tuple)):
             data["tags"] = json.dumps(list(data["tags"]), ensure_ascii=False)
+        if not data.get("fingerprint"):
+            fingerprint = problem_fingerprint(data.get("statement") or data.get("title") or "")
+            if fingerprint:
+                data["fingerprint"] = fingerprint
         with self._write() as con:
             cols = list(data.keys()) + ["created_at", "updated_at"]
             vals = list(data.values()) + [now, now]
@@ -483,14 +563,11 @@ class Store:
             return int(cur.lastrowid)
 
     def update_problem(self, problem_id: int, **fields: Any) -> None:
-        allowed = {
-            "title", "statement", "answer", "solution", "category", "ptype",
-            "difficulty", "method", "tags", "note", "mastery", "source",
-            "starred", "session_id",
-        }
-        data = {k: v for k, v in fields.items() if k in allowed}
+        data = {k: v for k, v in fields.items() if k in self.PROBLEM_FIELDS}
         if "tags" in data and isinstance(data["tags"], (list, tuple)):
             data["tags"] = json.dumps(list(data["tags"]), ensure_ascii=False)
+        if "statement" in data and "fingerprint" not in data:
+            data["fingerprint"] = problem_fingerprint(str(data["statement"] or ""))
         if not data:
             return
         data["updated_at"] = _now()
@@ -499,6 +576,140 @@ class Store:
             con.execute(
                 f"UPDATE problems SET {sets} WHERE id=?", [*data.values(), problem_id]
             )
+
+    def find_problem_by_fingerprint(self, fingerprint: str) -> "Problem | None":
+        if not fingerprint:
+            return None
+        row = self._conn().execute(
+            "SELECT * FROM problems WHERE fingerprint=? ORDER BY id LIMIT 1", (fingerprint,)
+        ).fetchone()
+        return self._row_to_problem(row) if row else None
+
+    def upsert_problem(self, **fields: Any) -> tuple[int, bool]:
+        """Insert, or refresh the existing row with the same statement.
+
+        Returns ``(problem_id, created)``.  Identity fields (``kind`` /
+        ``parent_id``) only apply on insert so that a variant never turns into
+        the original by accident.
+        """
+        statement = str(fields.get("statement") or "")
+        fingerprint = str(fields.get("fingerprint") or "") or problem_fingerprint(statement)
+        if fingerprint:
+            existing = self.find_problem_by_fingerprint(fingerprint)
+            if existing is not None:
+                updates = {
+                    key: value
+                    for key, value in fields.items()
+                    if key in self.PROBLEM_FIELDS
+                    and key not in ("kind", "parent_id", "fingerprint", "created_at")
+                    and value not in (None, "", [], {})
+                }
+                origin = str(fields.get("origin") or "").strip()
+                if origin:
+                    merged = [part for part in (existing.origin, origin) if part]
+                    updates["origin"] = "; ".join(dict.fromkeys(merged))[:400]
+                self.update_problem(existing.id, **updates)
+                return existing.id, False
+        return self.add_problem(**fields), True
+
+    def merge_duplicate_problems(self) -> int:
+        """Merge rows sharing a fingerprint; returns how many were removed."""
+        rows = self._conn().execute(
+            "SELECT * FROM problems WHERE COALESCE(fingerprint, '') <> '' ORDER BY id"
+        ).fetchall()
+        groups: dict[str, list[Problem]] = {}
+        for row in rows:
+            problem = self._row_to_problem(row)
+            groups.setdefault(problem.fingerprint, []).append(problem)
+        removed = 0
+        for items in groups.values():
+            if len(items) < 2:
+                continue
+            keep = max(items, key=lambda p: (self._problem_score(p), p.id))
+            others = [p for p in items if p.id != keep.id]
+            merged_tags = list(dict.fromkeys([*keep.tags, *[t for p in others for t in p.tags]]))
+            best_mastery = keep.mastery
+            best_rank = {"未掌握": 0, "复习中": 1, "已掌握": 2}
+            for problem in others:
+                if best_rank.get(problem.mastery, 0) > best_rank.get(best_mastery, 0):
+                    best_mastery = problem.mastery
+            fields: dict[str, Any] = {"tags": merged_tags[:12], "mastery": best_mastery}
+            if len(keep.answer or "") < max((len(p.answer or "") for p in others), default=0):
+                fields["answer"] = max((p.answer or "" for p in others), key=len)
+            if len(keep.solution or "") < max((len(p.solution or "") for p in others), default=0):
+                fields["solution"] = max((p.solution or "" for p in others), key=len)
+            if not keep.note:
+                fields["note"] = next((p.note for p in others if p.note), "")
+            if not keep.method:
+                fields["method"] = next((p.method for p in others if p.method), "")
+            if not keep.category:
+                fields["category"] = next((p.category for p in others if p.category), "")
+            if not keep.ptype:
+                fields["ptype"] = next((p.ptype for p in others if p.ptype), "")
+            fields["starred"] = 1 if any(p.starred for p in items) else keep.starred
+            self.update_problem(keep.id, **fields)
+            ids = [p.id for p in others]
+            placeholders = ",".join(["?"] * len(ids))
+            with self._write() as con:
+                con.execute(
+                    f"UPDATE problems SET parent_id=? WHERE parent_id IN ({placeholders})",
+                    [keep.id, *ids],
+                )
+                con.execute(f"DELETE FROM problems WHERE id IN ({placeholders})", ids)
+            removed += len(ids)
+        return removed
+
+    @staticmethod
+    def _problem_score(problem: Problem) -> int:
+        filled = sum(
+            1
+            for value in (problem.statement, problem.answer, problem.solution, problem.note)
+            if (value or "").strip()
+        )
+        return filled * 10 + min(len(problem.solution or "") // 100, 50)
+
+    def problem_source(self, problem: Problem) -> dict:
+        """A small, human-readable index of where a problem came from."""
+        info = {
+            "origin": getattr(problem, "origin", "") or "",
+            "source": getattr(problem, "source", "") or "",
+            "session_id": getattr(problem, "session_id", None),
+            "message_id": getattr(problem, "message_id", None),
+            "session_title": "",
+            "created_at": getattr(problem, "created_at", "") or "",
+        }
+        if info["session_id"]:
+            row = self._conn().execute(
+                "SELECT title FROM sessions WHERE id=?", (info["session_id"],)
+            ).fetchone()
+            if row:
+                info["session_title"] = row[0]
+        return info
+
+    def import_blocks(self, blocks: Sequence[str], *, source: str = "导入",
+                      origin: str = "") -> tuple[int, int]:
+        """Insert pasted problems (``---`` separated); returns (added, existing)."""
+        from .render import strip_for_title
+
+        added = existing = 0
+        for index, block in enumerate(blocks, start=1):
+            fields = block_to_fields(block)
+            statement = fields.get("statement") or block
+            title = fields.get("title") or strip_for_title(statement, 40)
+            pid, created = self.upsert_problem(
+                title=title or "未命名题目",
+                statement=statement,
+                answer=fields.get("answer", ""),
+                solution=fields.get("solution", ""),
+                source=source,
+                origin=f"{origin} #{index}".strip() if origin else f"#{index}",
+                kind="原题",
+            )
+            if created:
+                added += 1
+            else:
+                existing += 1
+        return added, existing
 
     def delete_problem(self, problem_id: int) -> None:
         with self._write() as con:
@@ -519,13 +730,17 @@ class Store:
         mastery: str = "",
         starred: bool = False,
         limit: int = 500,
+        kind: str = "",
+        source: str = "",
+        parent_id: int | None = None,
     ) -> list[Problem]:
         sql = "SELECT * FROM problems WHERE 1=1"
         args: list[Any] = []
         if keyword.strip():
-            sql += " AND (title LIKE ? OR statement LIKE ? OR method LIKE ? OR tags LIKE ? OR note LIKE ?)"
+            sql += (" AND (title LIKE ? OR statement LIKE ? OR method LIKE ? "
+                    "OR tags LIKE ? OR note LIKE ? OR solution LIKE ?)")
             like = f"%{keyword.strip()}%"
-            args.extend([like] * 5)
+            args.extend([like] * 6)
         if category:
             sql += " AND category=?"
             args.append(category)
@@ -538,6 +753,15 @@ class Store:
         if mastery:
             sql += " AND mastery=?"
             args.append(mastery)
+        if kind:
+            sql += " AND kind=?"
+            args.append(kind)
+        if source:
+            sql += " AND source=?"
+            args.append(source)
+        if parent_id is not None:
+            sql += " AND parent_id=?"
+            args.append(parent_id)
         if starred:
             sql += " AND starred=1"
         sql += " ORDER BY starred DESC, updated_at DESC LIMIT ?"
@@ -547,24 +771,37 @@ class Store:
 
     @staticmethod
     def _row_to_problem(row: sqlite3.Row) -> Problem:
+        keys = row.keys()
+
+        def get(name: str, default: Any = "") -> Any:
+            if name not in keys:
+                return default
+            value = row[name]
+            return default if value is None else value
+
         return Problem(
             id=row["id"],
             title=row["title"],
-            statement=row["statement"] or "",
-            answer=row["answer"] or "",
-            solution=row["solution"] or "",
-            category=row["category"] or "",
-            ptype=row["ptype"] or "",
-            difficulty=row["difficulty"] or "进阶",
-            method=row["method"] or "",
+            statement=get("statement"),
+            answer=get("answer"),
+            solution=get("solution"),
+            category=get("category"),
+            ptype=get("ptype"),
+            difficulty=get("difficulty", "进阶") or "进阶",
+            method=get("method"),
             tags=_json_loads(row["tags"], []),
-            note=row["note"] or "",
-            mastery=row["mastery"] or "未掌握",
-            source=row["source"] or "对话",
-            starred=row["starred"] or 0,
-            session_id=row["session_id"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
+            note=get("note"),
+            mastery=get("mastery", "未掌握") or "未掌握",
+            source=get("source", "对话") or "对话",
+            starred=get("starred", 0) or 0,
+            session_id=get("session_id", None),
+            created_at=get("created_at"),
+            updated_at=get("updated_at"),
+            kind=get("kind", "原题") or "原题",
+            parent_id=get("parent_id", None),
+            fingerprint=get("fingerprint"),
+            origin=get("origin"),
+            message_id=get("message_id", None),
         )
 
     def count_problems(self) -> dict[str, int]:
@@ -786,10 +1023,15 @@ class Store:
             star = "⭐ " if p.starred else ""
             parts.append(f"## {star}{p.title}")
             meta = " · ".join(
-                x for x in (p.category, p.ptype, p.difficulty, p.mastery) if x
+                x for x in (p.category, p.ptype, p.difficulty, p.mastery, p.kind) if x
             )
             if meta:
                 parts.append(f"*{meta}*")
+            origin = " · ".join(
+                x for x in (p.source, p.origin, f"原题 #{p.parent_id}" if p.parent_id else "") if x
+            )
+            if origin:
+                parts.append(f"来源：{origin}")
             if p.tags:
                 parts.append("标签：" + "、".join(p.tags))
             if p.method:

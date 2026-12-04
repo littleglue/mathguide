@@ -125,6 +125,11 @@ class Settings:
     difficulty: str = "自动"       # 自动 / 基础 / 进阶 / 竞赛 / 考研
     show_source: bool = True
     font_size: int = 12
+    # Typography (empty = auto: serif body, Cambria Math for formulas).
+    font_family: str = ""
+    math_family: str = ""
+    line_spacing: float = 1.6      # 1.0 ~ 2.2 (leading of the transcript)
+    chat_sash: int = 0             # saved position of the transcript divider
 
     # --- updates ----------------------------------------------------------
     auto_check_updates: bool = True
@@ -192,6 +197,18 @@ class Settings:
         except (TypeError, ValueError):
             self.font_size = 12
         self.font_size = max(9, min(self.font_size, 22))
+        self.font_family = (self.font_family or "").strip()[:40]
+        self.math_family = (self.math_family or "").strip()[:40]
+        try:
+            self.line_spacing = float(self.line_spacing)
+        except (TypeError, ValueError):
+            self.line_spacing = 1.6
+        self.line_spacing = max(1.0, min(self.line_spacing, 2.2))
+        try:
+            self.chat_sash = int(self.chat_sash)
+        except (TypeError, ValueError):
+            self.chat_sash = 0
+        self.chat_sash = max(0, min(self.chat_sash, 4000))
         self.update_url = (self.update_url or "").strip()
         if self.update_url and not self.update_url.startswith(("http://", "https://")):
             self.update_url = ""

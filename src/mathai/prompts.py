@@ -28,6 +28,20 @@ CONTEXT_HEADER = """\
 {context}
 """
 
+# The echoed problem statement: the app stores it in the problem bank, so the
+# format must be machine-readable (one single line, right at the top).
+STATEMENT_RULE = """\
+【固定格式：先重述题面】
+若用户这一轮提出/贴出的是一道**新题目**（文字、截图或拍照都算），回答的**第一行必须且只能是**：
+
+题面：<把题目完整、规范地重述一遍，公式用 LaTeX，写成一行>
+
+然后空一行，再按下面的结构作答。要求：
+- 这一行以「题面：」开头，不要加编号、不要加粗、不要换行；
+- 公式要与题目一致（含定义域、区间、上下标），OCR 有误时按图片更正；
+- 若用户只是追问（「继续 / 完整解答 / 拓展 / 举一反三」等），**不要**再重复题面。
+"""
+
 MODE_INSTRUCTIONS = {
     "approach": """\
 当前模式：**只给思路（引导模式）**。
@@ -95,27 +109,50 @@ MODE_INSTRUCTIONS = {
 3 个能把理解推进一层的问题，每个附一句探索方向。
 
 ## 五、举一反三
-出 2~3 道由浅入深的练习题，只给题目与提示，**不要给答案**（另起「<details>答案」折叠块，答案放在折叠块内）。
+出 2~3 道由浅入深的练习题，每题用固定格式（题面要完整、可独立求解）：
+
+### 练习 1（难度）
+题面：<完整题面，公式用 LaTeX>
+提示：<一句方向提示>
+
+答案统一放在文末「## 答案与解析」下，每题用「### 练习 N 答案」开头。
 
 引用资料时标注 [编号]。""",
     "quiz": """\
 当前模式：**举一反三出题模式**。
 
-按下面的结构输出（Markdown）：
+按下面的结构输出（Markdown）。每道题必须用固定格式，便于一键拆进题库：
 
 ## 一、同型巩固题
-围绕同一题型、同一方法出 2 道题（难度：基础 / 进阶），给出题目与一句提示，不给答案。
+### 练习 1（基础）
+题面：<完整、独立的题面，公式用 LaTeX，条件写全>
+提示：<一句方法提示，不剧透答案>
+### 练习 2（基础/进阶）
+题面：<…>
+提示：<…>
 
 ## 二、变式提升题
-改变条件/结论/背景出 2 道题（难度：进阶 / 竞赛或考研），说明「变在哪里、考什么」。
+### 练习 3（进阶）
+题面：<变在哪里、考什么，题干完整可独立求解>
+提示：<…>
+### 练习 4（进阶/竞赛或考研）
+题面：<…>
+提示：<…>
 
 ## 三、易错辨析题
-1 道专门针对常见错误的题目，指明陷阱位置（不剧透解法）。
+### 练习 5（易错）
+题面：<…>
+提示：<指出陷阱位置>
 
-## 四、答案与解析（折叠）
-把上面所有题目的答案与关键步骤放在「## 四、答案与解析」下，每题独立小节，步骤完整。可以在开头写一句：先自己做完再看。
+## 四、答案与解析（先自己做再看）
+### 练习 1 答案
+答案：<关键步骤，完整可复现>
+### 练习 2 答案
+答案：<…>
+（依次给出练习 3~5 的答案）
 
-硬性要求：题目必须条件完整、可解、无歧义；数值题要能算出干净结果；不要与用户原题重复。""",
+硬性要求：题目必须条件完整、可解、无歧义；数值题要能算出干净结果；不要与用户原题重复；
+每道题的「题面：」必须是一行完整题干，不允许只写「同上」「仿照原题」。""",
     "chat": """\
 当前模式：**自由问答**。
 
@@ -131,6 +168,8 @@ def context_block(context: str) -> str:
 
 def build_system_prompt(*, mode: str, context: str = "", difficulty: str = "自动") -> str:
     parts = [SYSTEM_PROMPT, MODE_INSTRUCTIONS.get(mode, MODE_INSTRUCTIONS["chat"])]
+    if mode in ("approach", "solve", "chat"):
+        parts.append(STATEMENT_RULE)
     if difficulty and difficulty != "自动":
         parts.append(f"讲解难度定位：面向「{difficulty}」水平的读者，术语与步骤详略按此调整。")
     if context.strip():
@@ -183,6 +222,8 @@ VISION_SYSTEM_PROMPT = """\
 
 def build_vision_system_prompt(*, mode: str, difficulty: str = "自动", context: str = "") -> str:
     parts = [VISION_SYSTEM_PROMPT]
+    if mode in ("approach", "solve", "chat"):
+        parts.append(STATEMENT_RULE)
     mode_note = {
         "approach": "本轮只给思路指引，不要给最终答案。",
         "solve": "本轮给出完整分步解答，每步写明依据。",
@@ -228,3 +269,76 @@ def classify_prompt(statement: str, taxonomy: list[dict]) -> str:
     return CLASSIFY_PROMPT.format(
         statement=(statement or "")[:3000], taxonomy="\n".join(lines) or "（空）"
     )
+
+
+# ---------------------------------------------------------------------------
+# Problem-bank assistant (题库内 AI 助手)
+# ---------------------------------------------------------------------------
+
+BANK_SYSTEM_PROMPT = """\
+你是「个人数学题库」的整理助手。用户会给你一道已经收藏的题目（含题面、答案、解答、笔记），
+你可以帮他：审题、补全解答、规范 LaTeX、指出常见错误、出一两道同型题。
+
+要求：
+1. 数学必须正确、步骤可复现；不确定的地方说明假设，不要编造定理。
+2. 公式用 LaTeX（行内 $...$，独立成行 $$...$$）。
+3. 回答尽量简短，先给结论再给理由；只回答用户问的那一点，不要长篇大论。
+4. 不要修改用户的题面，除非用户明确要求「校对题面」；需要写入题库时由用户点击按钮完成。
+"""
+
+
+def bank_system_prompt(problem) -> str:
+    """Context block: the current problem + the bank conventions."""
+    fields = []
+    title = getattr(problem, "title", "") or ""
+    statement = getattr(problem, "statement", "") or ""
+    answer = getattr(problem, "answer", "") or ""
+    solution = getattr(problem, "solution", "") or ""
+    note = getattr(problem, "note", "") or ""
+    category = getattr(problem, "category", "") or ""
+    ptype = getattr(problem, "ptype", "") or ""
+    kind = getattr(problem, "kind", "") or "原题"
+    if title:
+        fields.append(f"标题：{title}")
+    if category or ptype:
+        fields.append(f"分类/题型：{category} / {ptype}")
+    fields.append(f"类型：{kind}")
+    if statement:
+        fields.append(f"题面：\n{statement[:3000]}")
+    if answer:
+        fields.append(f"答案：\n{answer[:1500]}")
+    if solution:
+        fields.append(f"解答：\n{solution[:4000]}")
+    if note:
+        fields.append(f"笔记/错因：\n{note[:800]}")
+    return BANK_SYSTEM_PROMPT + "\n\n【当前题目】\n" + "\n\n".join(fields)
+
+
+def statement_fix_prompt(statement: str) -> str:
+    return (
+        "请把下面这道题的题面规范化：修正 OCR 错字、补全 LaTeX 公式与括号、整理为一行完整题干，"
+        "不要改变题意、不要加解答。\n\n只输出一行，以「题面：」开头。\n\n"
+        f"题面：{statement[:2000]}"
+    )
+
+
+def bank_solution_prompt(statement: str, answer: str = "") -> str:
+    extra = f"\n\n已知答案（可核对）：{answer[:500]}" if answer else ""
+    return (
+        "请给出下面这道题的完整解答，分步推导、每步写明依据，公式用 LaTeX，"
+        "最后用「**结论**：…」给出答案。\n\n"
+        f"题目：{statement[:2500]}{extra}"
+    )
+
+
+def split_problems_prompt(raw: str) -> str:
+    return (
+        "下面是一段用户粘贴的数学题目文本（可能含多道题，格式不统一）。"
+        "请把它拆成若干道**独立、完整**的题目，并输出 JSON 数组，不要输出其它内容。\n"
+        "每项字段：title（≤30 字）、statement（完整题面，LaTeX）、"
+        "answer（能确定的答案，否则空字符串）、category、ptype、difficulty"
+        "（基础/进阶/竞赛/考研）。\n"
+        "如果只有一道题，也返回只含一项的数组。\n\n"
+        f"文本：\n{raw[:8000]}"
+    )
+

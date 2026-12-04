@@ -128,6 +128,7 @@ class App:
         root.title(f"{APP_TITLE}  v{__version__}")
         self._first_run = not (data_dir() / "config.json").exists()
         self._just_updated = "--updated" in sys.argv[1:]
+        self._auto_check_done = False
         set_theme(root)
         self.update_events: "queue.Queue[dict]" = queue.Queue()
         self.update_ctl = UpdateController(lambda event: self.update_events.put(event))
@@ -143,7 +144,7 @@ class App:
         if self._just_updated:
             root.after(600, lambda: toast(self.root, f"已更新到 v{__version__}，更新完成"))
         root.after(120, self._poll_update_events)
-        root.after(1500, self._maybe_auto_check_update)
+        root.after(1500, self._check_update_on_startup)
 
     # ------------------------------------------------------------------ UI
     def _build(self) -> None:
@@ -189,6 +190,7 @@ class App:
             store=self.store,
             settings_provider=lambda: self.settings,
             ask_tutor=self.ask_tutor,
+            on_open_session=self.open_problem_source,
         )
         self.problems.pack(fill="both", expand=True)
         self.notebook.add(prob_frame, text="  🗂 题库  ")
@@ -263,6 +265,15 @@ class App:
         self.notebook.select(0)
         self.tutor.send_text(text, mode=mode)
 
+    def open_problem_source(self, session_id: int) -> None:
+        """Jump from a problem-bank entry back to the conversation it came from."""
+        try:
+            self.notebook.select(0)
+            self.tutor.load_session(int(session_id))
+            self._refresh_status()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打开失败", f"无法打开原对话：{exc}", parent=self.root)
+
     def reindex_all(self) -> None:
         for book in self.store.list_books(1000):
             if book.status != "排队中":
@@ -300,6 +311,10 @@ class App:
         self.settings = load_settings()
         self.settings_panel.settings_obj = self.settings
         self.tutor.view.refresh_fonts()
+        try:
+            self.problems.refresh_fonts()
+        except Exception:  # noqa: BLE001
+            pass
         self._refresh_status()
 
     def _problems_changed(self) -> None:
@@ -377,18 +392,25 @@ class App:
             return
         self.download_update()
 
-    def _maybe_auto_check_update(self) -> None:
+    def _check_update_on_startup(self) -> None:
+        """Check GitHub Releases on *every* launch (v1.2.0 behaviour).
+
+        The 24 h cache is intentionally bypassed here; it is only used by the
+        manual "立即检查更新" button.  Network failures stay silent (the settings
+        page shows the reason) so an offline laptop still starts cleanly.
+        """
+        if self._auto_check_done:
+            return
         if not self.settings.auto_check_updates or not is_frozen() or self._just_updated:
             return
-        try:
-            from .updater import load_state
-
-            state = load_state()
-            if state.checked_at and time.time() - state.checked_at < 24 * 3600:
-                return
-        except Exception:  # noqa: BLE001
-            pass
-        self.update_ctl.check_async(update_manifest_url(self.settings), current=__version__)
+        self._auto_check_done = True
+        self._update_settings_status("启动检查更新中…")
+        self.update_ctl.check_async(
+            update_manifest_url(self.settings),
+            current=__version__,
+            force=True,
+            use_cache=False,
+        )
 
     def check_for_updates(self, *, manual: bool = True) -> None:
         if not is_frozen():
@@ -556,6 +578,10 @@ class App:
     def on_close(self) -> None:
         try:
             self.settings.window_geometry = self.root.geometry()
+            try:
+                self.settings.chat_sash = self.tutor.view.sash_position()
+            except Exception:  # noqa: BLE001
+                pass
             save_settings(self.settings)
         except Exception:  # noqa: BLE001
             pass
@@ -759,6 +785,109 @@ def run_delete_check() -> int:
     return 0 if ok and state.get("passed") else 1
 
 
+def run_bank_check() -> int:
+    """GUI-level regression for the problem bank (dedupe / variants / import).
+
+    Usage: ``AI数学助手.exe --checkbank``; the report goes to
+    ``%TEMP%\\mathguide-bankcheck.txt``.
+    """
+    import tempfile
+    from pathlib import Path
+
+    lines: list[str] = []
+    state: dict = {}
+    ok = True
+    root = tk.Tk()
+    app = App(root)
+    panel = app.problems
+    tutor = app.tutor
+    store = app.store
+
+    def step(message: str) -> None:
+        lines.append(message)
+
+    def phase1() -> None:
+        nonlocal ok
+        try:
+            session = store.create_session("题库自检")
+            tutor.session_id = session.id
+            statement = "求 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$ 的值。"
+            tutor._problem_number = 1
+            tutor._problem_statement = statement
+            pid1, created1 = tutor._save_problem(statement=statement, solution="第一版")
+            pid2, created2 = tutor._save_problem(statement=statement, solution="第二版")
+            rows = store.list_problems()
+            step(f"save twice: {pid1}/{created1} {pid2}/{created2} rows={len(rows)}")
+            state["dedupe"] = bool(
+                pid1 and pid1 == pid2 and created1 and not created2 and len(rows) == 1
+            )
+
+            variant_id = store.add_problem(
+                title="变式", statement="证明 $\\sqrt{3}$ 是无理数，使用反证法并说明矛盾来源。",
+                kind="变式", parent_id=pid1, source="手动",
+            )
+            children = store.list_problems(parent_id=pid1)
+            step(f"variant children: {[c.id for c in children]}")
+            state["variant"] = any(child.id == variant_id for child in children)
+
+            added, existing = store.import_blocks(
+                [statement, "证明 $\\sqrt{2}$ 是无理数，使用反证法并说明矛盾来源。"],
+                origin="自检",
+            )
+            step(f"import: added={added} existing={existing}")
+            state["import"] = added == 1 and existing == 1
+
+            panel.refresh()
+            problem = store.get_problem(pid1)
+            if problem:
+                panel.load_problem(problem)
+                panel._render_preview()
+                preview = panel.preview.get("1.0", "end")
+                step(f"preview: {preview.strip()[:70]!r}")
+                state["preview"] = ("sin" in preview) or ("lim" in preview)
+            else:
+                state["preview"] = False
+
+            from .statements import parse_exercises
+
+            quiz = (
+                "## 一、同型巩固题\n### 练习 1（基础）\n"
+                "题面：求 $1+1$ 的值并说明理由。\n提示：算术\n"
+                "## 四、答案与解析\n### 练习 1 答案\n答案：2\n"
+            )
+            items = parse_exercises(quiz)
+            step(f"exercises: {items}")
+            state["exercises"] = bool(items) and items[0]["statement"].startswith("求")
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            step("FAIL: " + str(exc))
+            import traceback as _tb
+
+            step(_tb.format_exc(limit=2))
+        finally:
+            try:
+                store.delete_sessions([s.id for s in store.list_sessions(1000)])
+                for problem in store.list_problems(limit=1000):
+                    store.delete_problem(problem.id)
+            except Exception:  # noqa: BLE001
+                pass
+            report = Path(tempfile.gettempdir()) / "mathguide-bankcheck.txt"
+            try:
+                report.write_text("\n".join(lines), encoding="utf-8")
+            except OSError:
+                pass
+            try:
+                app.on_close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    root.after(400, phase1)
+    root.after(25000, lambda: root.destroy())
+    root.mainloop()
+    keys = ("dedupe", "variant", "import", "preview", "exercises")
+    return 0 if ok and all(state.get(key) for key in keys) else 1
+
+
 def run_selftest(hold_seconds: float = 0.0) -> int:
     """Headless check of the packaged runtime (``--selftest [hold_seconds]``).
 
@@ -831,6 +960,20 @@ def run_selftest(hold_seconds: float = 0.0) -> int:
         out = latex_to_unicode(r"$\int_0^1 x^2\,dx=\frac{1}{3}$")
         return out
 
+    def statement_check():
+        from .statements import parse_exercises, problem_fingerprint, statement_from
+
+        answer = (
+            "题面：求 $\\lim_{x\\to0}\\frac{\\sin x}{x}$ 的值。\n\n## 一、思路\n略"
+        )
+        statement = statement_from(answer)
+        fingerprint = problem_fingerprint(statement)
+        items = parse_exercises(
+            "### 练习 1（基础）\n题面：求 $1+1$。\n提示：算术\n"
+            "## 答案与解析\n### 练习 1 答案\n答案：2\n"
+        )
+        return f"statement={statement[:20]!r} fp={fingerprint[:8]} exercises={len(items)}"
+
     def docx_check():
         try:
             import docx  # noqa: F401
@@ -842,6 +985,7 @@ def run_selftest(hold_seconds: float = 0.0) -> int:
     check("storage", storage_check)
     check("pdf", pdf_check)
     check("render", render_check)
+    check("statement", statement_check)
     check("docx", docx_check)
     text = "\n".join(lines)
     report = Path(tempfile.gettempdir()) / "mathguide-selftest.txt"
@@ -933,6 +1077,8 @@ def main() -> int:
         return run_image_check(path)
     if "--checkdelete" in args:
         return run_delete_check()
+    if "--checkbank" in args:
+        return run_bank_check()
     if "--updatecheck" in args:
         index = args.index("--updatecheck")
         url = args[index + 1] if index + 1 < len(args) and not args[index + 1].startswith("--") else ""

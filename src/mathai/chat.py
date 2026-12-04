@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -19,9 +21,11 @@ from .attachments import (Attachment, describe_attachment, is_image_path, is_tex
 from .config import Settings
 from .render import fix_tk_text, markdown_to_spans, strip_for_title
 from .retrieval import Hit, Retriever, format_context, sources_payload
+from .statements import is_placeholder, parse_exercises, problem_fingerprint, statement_from
 from .storage import MODE_LABELS, Message, Store
 from .ui import (BORDER, CARD, CJK_FONT, ERR, MONO_FONT, MUTED, PRIMARY, PRIMARY_DARK,
-                 ScrollFrame, bind_ctrl_enter, toast)
+                 ScrollFrame, bind_ctrl_enter, configure_body_tags, insert_spans,
+                 resolve_body_font, toast)
 
 try:  # optional drag & drop
     from tkinterdnd2 import DND_FILES
@@ -49,6 +53,14 @@ QUICK_CHIPS = [
 MATH_SYMBOLS = ["∫", "∑", "∏", "√", "∞", "∂", "∇", "≤", "≥", "≠", "≈", "∈", "∉", "⊂", "∪", "∩",
                 "→", "⇒", "⇔", "∀", "∃", "α", "β", "γ", "θ", "λ", "μ", "π", "σ", "ω", "Δ", "矩阵", "极限", "导数", "积分"]
 
+# A short message that asks about the *current* problem instead of posing a new
+# one; it must not overwrite the remembered statement.
+_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:请|麻烦|帮我)?\s*(?:继续|完整|详细|解答|答案|步骤|给出|针对|围绕|"
+    r"拓展|扩展|延伸|举一反三|再来|出题|谢谢|好的|可以|嗯|why|为什么|怎么想到|"
+    r"这道题|这个题|上一题|第\s*\d+\s*步)"
+)
+
 
 class ChatView(ttk.Frame):
     """Scrolling transcript with styled tags + right-hand source panel."""
@@ -59,7 +71,7 @@ class ChatView(ttk.Frame):
         self._build()
 
     def _build(self) -> None:
-        paned = ttk.Panedwindow(self, orient="horizontal")
+        self.paned = paned = ttk.Panedwindow(self, orient="horizontal")
         paned.pack(fill="both", expand=True)
 
         left = ttk.Frame(paned, style="Card.TFrame")
@@ -90,6 +102,12 @@ class ChatView(ttk.Frame):
         self.text.pack(side="left", fill="both", expand=True)
         self.scroll.pack(side="right", fill="y")
         self._configure_tags()
+        self._last_text_width = 0
+        self._pending_top: str | None = None
+        self._sash_value = 0
+        self.text.bind("<Configure>", self._on_text_configure, add="+")
+        paned.bind("<ButtonRelease-1>", self._on_sash_release, add="+")
+        self.after(120, self._restore_sash)
 
         header = ttk.Frame(right, style="Card.TFrame")
         header.pack(fill="x")
@@ -101,27 +119,85 @@ class ChatView(ttk.Frame):
         self._render_sources([])
 
     def _configure_tags(self) -> None:
-        t = self.text
-        size = self.settings_provider().font_size if self.settings_provider else 11
-        t.tag_configure("body", font=(CJK_FONT, size), foreground="#1f2329", spacing3=3)
-        t.tag_configure("user_label", font=(CJK_FONT, 9, "bold"), foreground=PRIMARY, spacing1=10)
-        t.tag_configure("user", font=(CJK_FONT, size), foreground="#16233d", background="#e9effc",
-                        lmargin1=24, lmargin2=24, rmargin=40, spacing1=2, spacing3=2)
-        t.tag_configure("ai_label", font=(CJK_FONT, 9, "bold"), foreground="#7c3aed", spacing1=10)
-        t.tag_configure("h1", font=(CJK_FONT, size + 2, "bold"), foreground="#111827", spacing1=12, spacing3=4)
-        t.tag_configure("h2", font=(CJK_FONT, size + 1, "bold"), foreground="#1b2430", spacing1=10, spacing3=3)
-        t.tag_configure("h3", font=(CJK_FONT, size, "bold"), foreground="#243040", spacing1=6, spacing3=2)
-        t.tag_configure("bold", font=(CJK_FONT, size, "bold"), foreground="#111827")
-        t.tag_configure("item", lmargin1=12, lmargin2=26)
-        t.tag_configure("code", font=(MONO_FONT, size - 1), background="#f2f4f8", foreground="#243040")
-        t.tag_configure("hr", foreground=BORDER, spacing1=6, spacing3=6)
-        t.tag_configure("muted", font=(CJK_FONT, 9), foreground=MUTED, spacing3=6)
-        t.tag_configure("error", font=(CJK_FONT, 10), foreground=ERR, spacing3=6)
-        t.tag_configure("typing", font=(CJK_FONT, 9), foreground=MUTED)
-        t.tag_configure("stream", lmargin1=0, lmargin2=0)
+        settings = self.settings_provider() if self.settings_provider else None
+        family, math_family = (
+            resolve_body_font(settings) if settings is not None else (CJK_FONT, CJK_FONT)
+        )
+        size = int(getattr(settings, "font_size", 11) or 11)
+        spacing = float(getattr(settings, "line_spacing", 1.6) or 1.6)
+        configure_body_tags(
+            self.text, family=family, size=size, line_spacing=spacing, math_family=math_family
+        )
+        self.text.configure(font=(family, size))
 
     def refresh_fonts(self) -> None:
         self._configure_tags()
+
+    # ------------------------------------------------------- pane / reflow
+    def _on_sash_release(self, _event=None) -> None:
+        try:
+            self._sash_value = int(self.paned.sashpos(0))
+        except tk.TclError:
+            pass
+
+    def _restore_sash(self) -> None:
+        settings = self.settings_provider() if self.settings_provider else None
+        value = int(getattr(settings, "chat_sash", 0) or 0)
+        try:
+            width = self.paned.winfo_width()
+        except tk.TclError:
+            return
+        if width <= 200:
+            # The paned window is not mapped yet; try again shortly.
+            if getattr(self, "_sash_attempts", 0) < 20:
+                self._sash_attempts = getattr(self, "_sash_attempts", 0) + 1
+                self.after(120, self._restore_sash)
+            return
+        if not 120 < value < width - 120:
+            value = int(width * 0.72)  # transcript first, sources on the right
+        try:
+            self.paned.sashpos(0, value)
+            self._sash_value = value
+        except tk.TclError:
+            pass
+
+    def sash_position(self) -> int:
+        try:
+            return int(self.paned.sashpos(0))
+        except tk.TclError:
+            return self._sash_value
+
+    def _on_text_configure(self, _event=None) -> None:
+        """Keep the reading position when the pane width changes.
+
+        Dragging the left/right divider re-wraps every paragraph, which changes
+        the scrollbar range and used to jump the transcript around.  Remembering
+        the top line index and restoring it keeps the view stable.
+        """
+        try:
+            width = self.text.winfo_width()
+        except tk.TclError:
+            return
+        if width == self._last_text_width:
+            return
+        self._last_text_width = width
+        if width <= 1 or self._at_end():
+            self._pending_top = None
+            return
+        try:
+            self._pending_top = self.text.index("@0,0")
+        except tk.TclError:
+            return
+        self.after(40, self._restore_top)
+
+    def _restore_top(self) -> None:
+        index, self._pending_top = self._pending_top, None
+        if not index:
+            return
+        try:
+            self.text.yview(index)
+        except tk.TclError:
+            pass
 
     # ---------------------------------------------------------- transcript
     def clear(self) -> None:
@@ -145,10 +221,30 @@ class ChatView(ttk.Frame):
         self.text.insert("end", text, tags)
         self.text.configure(state="disabled")
 
-    def add_user(self, text: str) -> None:
-        self._append("\n你\n", ("user_label",))
+    def add_user(self, text: str, index: int | None = None) -> None:
+        label = f"问题 {index} · 你" if index else "你"
+        self._append(f"\n{label}\n", ("user_label",))
         self._append(fix_tk_text(text).strip() + "\n", ("user",))
         self._scroll_end(force=True)
+
+    def add_statement(self, text: str, label: str = "题面（图片识别）") -> None:
+        """Show the statement recognised from an image (or restated by the model)."""
+        text = fix_tk_text(text or "").strip()
+        if not text:
+            return
+        self._append(f"\n{label}\n", ("muted",))
+        self._append(text + "\n", ("stmt",))
+        self._scroll_end(force=True)
+
+    def jump_to(self, marker: str) -> None:
+        """Scroll to a saved turn marker and flash it."""
+        try:
+            start = self.text.index(marker + "_start")
+            self.text.see(start)
+            self.text.tag_add("find", start, marker + "_end")
+            self.text.after(1600, lambda: self.text.tag_remove("find", "1.0", "end"))
+        except tk.TclError:
+            pass
 
     def add_assistant(self, text: str, *, mode: str = "", sources: list[dict] | None = None) -> str:
         marker = f"asst_{time.time_ns()}"
@@ -168,23 +264,18 @@ class ChatView(ttk.Frame):
         t = self.text
         t.configure(state="normal")
         start = marker + "_start"
+        end = marker + "_end"
         try:
-            t.delete(start, "end")
-            spans = markdown_to_spans(text)
-            first = True
-            for chunk, style in spans:
-                if not chunk:
-                    continue
-                tags: tuple[str, ...] = ("body",)
-                if style in ("bold", "h1", "h2", "h3", "item", "code", "hr"):
-                    tags = ("body", style)
-                if first:
-                    t.insert(start, chunk, tags)
-                    first = False
-                else:
-                    t.insert("end", chunk, tags)
-            t.mark_set(marker + "_end", "end-1c")
-            t.mark_gravity(marker + "_end", "right")
+            # Delete only what this message already owns.  Deleting up to "end"
+            # would swallow the label's line break (Tk keeps the last newline),
+            # which glued the body onto the "助手 · 模式" caption.
+            try:
+                t.delete(start, end)
+            except tk.TclError:
+                pass
+            insert_spans(t, markdown_to_spans(text), index=start)
+            t.mark_set(end, "end-1c")
+            t.mark_gravity(end, "right")
         finally:
             t.configure(state="disabled")
 
@@ -311,6 +402,14 @@ class TutorPanel(ttk.Frame):
         self._typing_marker: str | None = None
         self._retrieval_hits: list[Hit] = []
         self._pending_attachments: list[tuple[int, list[Attachment]]] = []
+        # --- problem statement (v1.2.0) ----------------------------------
+        self._problem_statement = ""
+        self._problem_message_id: int | None = None
+        self._problem_saved_id: int | None = None
+        self._problem_number = 0
+        self._index_entries: list[dict] = []
+        self._search_var = tk.StringVar()
+        self._filter_job: str | None = None
         self._build()
         self._setup_dnd()
         self._load_sessions()
@@ -351,11 +450,20 @@ class TutorPanel(ttk.Frame):
         ttk.Button(row, text="删除选中", command=self.delete_selected_session).pack(
             side="left", fill="x", expand=True
         )
-        ttk.Button(row, text="清空", width=6, command=self.clear_all_sessions).pack(
+        ttk.Button(row, text="清空", command=self.clear_all_sessions).pack(
             side="left", padx=(4, 0)
         )
 
-        ttk.Label(side, text="历史对话", style="CardMuted.TLabel").pack(anchor="w", pady=(8, 2))
+        ttk.Label(side, text="历史对话（索引）", style="CardMuted.TLabel").pack(anchor="w", pady=(8, 2))
+        search_row = ttk.Frame(side, style="Card.TFrame")
+        search_row.pack(fill="x", pady=(0, 4))
+        self.search_entry = ttk.Entry(search_row, textvariable=self._search_var)
+        self.search_entry.pack(side="left", fill="x", expand=True)
+        self.search_entry.bind("<Return>", lambda _e: self._load_sessions())
+        self._search_var.trace_add("write", lambda *_args: self._queue_filter())
+        ttk.Button(search_row, text="✕", width=2, command=self._clear_search).pack(
+            side="left", padx=(2, 0)
+        )
         list_wrap = ttk.Frame(side, style="Card.TFrame")
         list_wrap.pack(fill="both", expand=True)
         self.session_list = tk.Listbox(
@@ -450,6 +558,14 @@ class TutorPanel(ttk.Frame):
         self.save_btn = ttk.Button(chips, text="存入题库", style="Chip.TButton",
                                    command=self.save_last_problem)
         self.save_btn.pack(side="right")
+        self.index_btn = ttk.Menubutton(chips, text="题目索引 ▾")
+        self._index_menu = tk.Menu(self, tearoff=0)
+        self.index_btn["menu"] = self._index_menu
+        self.index_btn.pack(side="right", padx=(0, 6))
+        self.quiz_btn = ttk.Button(chips, text="练习存入题库", style="Chip.TButton",
+                                   command=self.save_exercises)
+        self.quiz_btn.pack(side="right", padx=(0, 6))
+        self.quiz_btn.pack_forget()
 
         self.view = ChatView(main, self.settings_provider)
         self.view.pack(fill="both", expand=True, pady=(0, 4))
@@ -635,15 +751,56 @@ class TutorPanel(ttk.Frame):
     def _load_sessions(self) -> None:
         self.session_list.delete(0, "end")
         self._session_map = []
-        for session in self.store.list_sessions(200):
-            label = f"{session.title[:18]}"
-            self.session_list.insert("end", f" {label}")
+        keyword = self._search_var.get().strip()
+        try:
+            rows = self.store.search_sessions(keyword, 200)
+        except Exception:  # noqa: BLE001
+            rows = [(session, 0) for session in self.store.list_sessions(200)]
+        for number, (session, hits) in enumerate(rows, start=1):
+            label = session.title[:16] or "新对话"
+            suffix = f" · 命中{hits}" if keyword and hits else ""
+            self.session_list.insert("end", f"{number:02d} {label}{suffix}")
             self._session_map.append(session.id)
         if self.session_id in self._session_map:
             index = self._session_map.index(self.session_id)
             self.session_list.selection_clear(0, "end")
             self.session_list.selection_set(index)
             self.session_list.see(index)
+
+    def _queue_filter(self) -> None:
+        """Debounce the conversation search box (no query per keystroke)."""
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except tk.TclError:
+                pass
+        self._filter_job = self.after(220, self._apply_filter)
+
+    def _apply_filter(self) -> None:
+        self._filter_job = None
+        self._load_sessions()
+
+    def _clear_search(self) -> None:
+        if self._search_var.get():
+            self._search_var.set("")
+        self._load_sessions()
+
+    def _rebuild_index(self) -> None:
+        """Fill the 「题目索引」 menu with this conversation's problems."""
+        menu = self._index_menu
+        try:
+            menu.delete(0, "end")
+        except tk.TclError:
+            return
+        if not self._index_entries:
+            menu.add_command(label="（本对话还没有题目）", state="disabled")
+            return
+        for entry in self._index_entries[-40:]:
+            label = f"{entry['n']}. {entry['title']}"
+            menu.add_command(
+                label=label[:46],
+                command=lambda marker=entry["marker"]: self.view.jump_to(marker),
+            )
 
     def _on_session_select(self, _event=None) -> None:
         sel = self.session_list.curselection()
@@ -681,6 +838,12 @@ class TutorPanel(ttk.Frame):
         self._last_assistant = ""
         self._last_mode = ""
         self._retrieval_hits = []
+        self._problem_statement = ""
+        self._problem_message_id = None
+        self._problem_saved_id = None
+        self._problem_number = 0
+        self._index_entries = []
+        self._rebuild_index()
 
     def load_session(self, session_id: int) -> None:
         session = self.store.get_session(session_id)
@@ -696,15 +859,36 @@ class TutorPanel(ttk.Frame):
             return
         for message in messages:
             if message.role == "user":
-                self.view.add_user(message.content)
                 meta = message.meta or {}
+                if not self._is_followup_text(message.content) or not self._problem_number:
+                    self._problem_number += 1
+                    self._problem_message_id = message.id
+                statement = str(meta.get("statement") or "")
+                if statement:
+                    self._problem_statement = statement
+                self.view.add_user(message.content, index=self._problem_number)
                 for att in meta.get("attachments") or []:
                     label = att.get("name") or "附件"
                     self.view.add_notice("  ↳ " + str(label))
             else:
-                self.view.add_assistant(message.content, mode=message.mode, sources=message.sources)
+                marker = self.view.add_assistant(
+                    message.content, mode=message.mode, sources=message.sources
+                )
                 self._last_assistant = message.content
                 self._last_mode = message.mode
+                statement = statement_from(message.content) or str(
+                    (message.meta or {}).get("statement") or ""
+                )
+                if statement:
+                    self._problem_statement = statement
+                    self._index_entries.append(
+                        {
+                            "n": self._problem_number or len(self._index_entries) + 1,
+                            "title": strip_for_title(statement, 22),
+                            "marker": marker,
+                        }
+                    )
+        self._rebuild_index()
         self._load_sessions()
         self._remember_session()
 
@@ -798,13 +982,14 @@ class TutorPanel(ttk.Frame):
     def _welcome(self) -> None:
         self.view.clear()
         self.view.add_notice(
-            "把数学题（文字、公式、截图或拍照）发给我：我会先带你理清思路、"
-            "指出考查的方法与易错点，不会一上来就给答案。\n"
+            "把数学题（文字、公式、截图或拍照）发给我：我会先用一行「题面：…」把题目完整复述一遍，"
+            "再带你理清思路、指出考查的方法与易错点，不会一上来就给答案。\n"
             "• 回复「继续」或点击「完整解答」→ 分步详细推导\n"
             "• 点击「拓展知识」→ 相关知识地图与一般化\n"
-            "• 点击「举一反三」→ 同型巩固与变式练习\n"
+            "• 点击「举一反三」→ 同型巩固与变式练习（可一键拆进题库）\n"
             "• 已导入的图书会自动参与检索，回答里会标出 [1][2] 出处\n"
-            "• 图片：点「＋ 图片/文件」、Ctrl+V 粘贴截图，或把图片/题目文件直接拖进窗口"
+            "• 图片：点「＋ 图片/文件」、Ctrl+V 粘贴截图，或把图片/题目文件直接拖进窗口\n"
+            "• 左侧历史对话支持搜索（标题与正文）；「题目索引 ▾」可跳回本对话任一题"
         )
 
     # ------------------------------------------------------------- sending
@@ -836,6 +1021,13 @@ class TutorPanel(ttk.Frame):
             return
         if self.session_id is None:
             self.new_session()
+        # A new problem resets the statement; a follow-up keeps the previous one.
+        follow_up = self._is_followup_text(text)
+        new_problem = bool(text or attachments) and not follow_up
+        if new_problem:
+            self._problem_number += 1
+            self._problem_statement = text
+            self._problem_saved_id = None
         # Persist the question; placeholder text for image-only questions.
         stored_text = text or "（图片题目）"
         if self._is_first_message():
@@ -845,10 +1037,12 @@ class TutorPanel(ttk.Frame):
             self.session_id, "user", stored_text,
             meta={"attachments": [a.to_meta() for a in attachments]} if attachments else None,
         )
+        if new_problem:
+            self._problem_message_id = user_message.id
         self._pending_attachments = [(user_message.id, attachments)] if attachments else []
         self._last_question = stored_text
         self._pending_user_text = stored_text
-        self.view.add_user(stored_text)
+        self.view.add_user(stored_text, index=self._problem_number or None)
         for att in attachments:
             self.view.add_notice("  ↳ " + describe_attachment(att))
         self._attachments = []
@@ -872,6 +1066,14 @@ class TutorPanel(ttk.Frame):
 
     def _is_first_message(self) -> bool:
         return not self.store.list_messages(self.session_id or 0, limit=2)
+
+    def _is_followup_text(self, text: str) -> bool:
+        value = (text or "").strip()
+        if not value:
+            return False
+        if len(value) > 60:
+            return False
+        return bool(_FOLLOWUP_RE.match(value))
 
     def _infer_mode(self, text: str) -> str:
         if re_search(r"(完整|详细|解答|答案|解一下|继续|步骤|过程|求解)", text):
@@ -905,6 +1107,16 @@ class TutorPanel(ttk.Frame):
                     hits = []
             context = format_context(hits) if hits else ""
             has_images = any(att.is_image for att in attachments)
+            if has_images:
+                self._run_ocr(settings, attachments)
+                ocr_text = "\n\n".join(
+                    att.ocr_text.strip()
+                    for att in attachments
+                    if att.is_image and att.ocr_text.strip()
+                )
+                if ocr_text:
+                    # Show the recognised statement right under the image.
+                    self.events.put({"kind": "statement_image", "text": ocr_text})
             if has_images:
                 # Compact prompt + generous budget: the vision model's internal
                 # reasoning counts towards max_tokens, and a long system prompt
@@ -994,6 +1206,27 @@ class TutorPanel(ttk.Frame):
                 {"kind": "error", "message": f"{exc}\n{traceback.format_exc(limit=2)}"}
             )
 
+    def _run_ocr(self, settings: Settings, attachments: list[Attachment]) -> None:
+        """OCR every image attachment (LaTeX-aware) before prompting."""
+        if not settings.image_ocr:
+            return
+        for att in attachments:
+            if not att.is_image or att.ocr_text:
+                continue
+            payload = att.data_url.split(",", 1)[1] if "," in att.data_url else ""
+            if not payload:
+                continue
+            try:
+                att.ocr_text = ocr_image(
+                    base64.b64decode(payload),
+                    api_key=settings.api_key,
+                    base_url=settings.base_url,
+                    timeout=120.0,
+                )
+            except Exception as exc:  # noqa: BLE001 - fall back to the vision model
+                att.ocr_text = ""
+                att.error = str(exc)
+
     def _build_messages(
         self,
         system: str,
@@ -1042,21 +1275,6 @@ class TutorPanel(ttk.Frame):
         settings: Settings,
     ) -> list[dict]:
         """OpenAI-style multimodal content: text part + image_url parts."""
-        for att in attachments:
-            if att.is_image and not att.ocr_text and settings.image_ocr:
-                try:
-                    raw = load_image(att.path).data_url if att.path else att.data_url
-                    payload = raw.split(",", 1)[1] if "," in raw else ""
-                    att.ocr_text = ocr_image(
-                        __import__("base64").b64decode(payload),
-                        api_key=settings.api_key,
-                        base_url=settings.base_url,
-                        timeout=120.0,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    att.ocr_text = ""
-                    att.error = str(exc)
-
         text_parts: list[str] = []
         base_prompt = prompts.build_user_prompt(question, mode=mode)
         if not question.strip() or question.strip() in ("（图片题目）",):
@@ -1111,6 +1329,9 @@ class TutorPanel(ttk.Frame):
                     "", mode=self.mode_var.get(), sources=event.get("hits") or []
                 )
                 self.status_var.set("生成中…")
+                self._show_quiz_button(False)
+            elif kind == "statement_image":
+                self._handle_image_statement(event.get("text") or "")
             elif kind == "delta":
                 if not self._stream_marker:
                     self._remove_typing()
@@ -1128,26 +1349,45 @@ class TutorPanel(ttk.Frame):
                 self.view._render_sources(sources)
                 self._last_assistant = text
                 self._last_mode = event.get("mode", "")
+                statement = statement_from(text)
+                if statement:
+                    if statement != self._problem_statement:
+                        self._problem_saved_id = None
+                    self._problem_statement = statement
+                    self._index_entries.append(
+                        {
+                            "n": self._problem_number or len(self._index_entries) + 1,
+                            "title": strip_for_title(statement, 22),
+                            "marker": self._stream_marker,
+                        }
+                    )
+                    self._rebuild_index()
                 self._persist_attachment_meta()
+                meta = {
+                    "elapsed": round(event.get("elapsed", 0), 1),
+                    "tokens": event.get("usage", 0),
+                }
+                if statement:
+                    meta["statement"] = statement
                 self.store.add_message(
                     self.session_id or 0,
                     "assistant",
                     text,
                     mode=event.get("mode", ""),
                     sources=sources,
-                    meta={
-                        "elapsed": round(event.get("elapsed", 0), 1),
-                        "tokens": event.get("usage", 0),
-                    },
+                    meta=meta,
                 )
                 self._finish_busy(
                     f"完成 · {event.get('elapsed', 0):.1f}s · 约 {event.get('usage', 0)} tokens"
                 )
                 self._refresh_sessions_after_turn()
-                if (self.settings_provider().auto_save_problems
-                        and event.get("mode") in ("approach", "solve", "chat")
-                        and not re_search(r"(继续|完整解答|详细解答|给出解答|答案|拓展|举一反三|出题|谢谢)", self._last_question)
-                        and len(self._last_question.strip()) >= 8):
+                self._show_quiz_button(event.get("mode") == "quiz")
+                if (
+                    self.settings_provider().auto_save_problems
+                    and event.get("mode") in ("approach", "solve")
+                    and self._problem_statement
+                    and not is_placeholder(self._problem_statement)
+                ):
                     self._auto_save_problem(text)
             elif kind == "notice":
                 self.view.add_notice("（" + str(event.get("message") or "") + "）")
@@ -1164,19 +1404,54 @@ class TutorPanel(ttk.Frame):
         if not started and self.busy and self._stream_marker is None and self._typing_marker is None:
             self._typing_marker = self.view.add_typing("思考中…")
 
+    def _handle_image_statement(self, text: str) -> None:
+        """Show the OCR statement under the picture and remember it."""
+        text = (text or "").strip()
+        if not text:
+            return
+        if not self._problem_statement or is_placeholder(self._problem_statement):
+            self._problem_statement = text
+            self._problem_saved_id = None
+        self.view.add_statement(text, label="题面（图片识别）")
+        attachments = [att for _mid, items in self._pending_attachments for att in items]
+        meta: dict = {"statement": text}
+        if attachments:
+            meta["attachments"] = [att.to_meta() for att in attachments]
+        try:
+            if self._problem_message_id:
+                self.store.update_message_meta(self._problem_message_id, meta)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _persist_attachment_meta(self) -> None:
-        """Store the OCR result alongside the user message once it is ready."""
+        """Store the OCR result (and the statement) alongside the user message."""
         pending = getattr(self, "_pending_attachments", None) or []
+        statement = (
+            "" if not self._problem_statement or is_placeholder(self._problem_statement)
+            else self._problem_statement
+        )
         for message_id, attachments in pending:
-            if not any(att.ocr_text or att.error for att in attachments):
+            if not attachments:
                 continue
+            if not statement and not any(att.ocr_text or att.error for att in attachments):
+                continue
+            meta: dict = {"attachments": [att.to_meta() for att in attachments]}
+            if statement:
+                meta["statement"] = statement
             try:
-                self.store.update_message_meta(
-                    message_id, {"attachments": [att.to_meta() for att in attachments]}
-                )
+                self.store.update_message_meta(message_id, meta)
             except Exception:  # noqa: BLE001
                 pass
         self._pending_attachments = []
+
+    def _show_quiz_button(self, visible: bool) -> None:
+        try:
+            if visible:
+                self.quiz_btn.pack(side="right", padx=(0, 6))
+            else:
+                self.quiz_btn.pack_forget()
+        except tk.TclError:
+            pass
 
     def _remove_typing(self) -> None:
         if self._typing_marker:
@@ -1203,51 +1478,121 @@ class TutorPanel(ttk.Frame):
         self.status_var.set("已请求停止（当前请求会尽快结束）")
 
     # ----------------------------------------------------------- problems
+    def _difficulty_value(self) -> str:
+        difficulty = self.settings_provider().difficulty
+        return difficulty if difficulty in ("基础", "进阶", "竞赛", "考研") else "进阶"
+
+    def _origin_label(self) -> str:
+        return f"对话 #{self.session_id}" if self.session_id else "对话"
+
+    def _save_problem(
+        self,
+        *,
+        statement: str,
+        solution: str = "",
+        kind: str = "原题",
+        parent_id: int | None = None,
+        answer: str = "",
+        title: str = "",
+        remember: bool = True,
+    ) -> tuple[int | None, bool]:
+        """Upsert into the problem bank; returns ``(id, created)``."""
+        statement = (statement or "").strip()
+        if not statement:
+            return None, False
+        try:
+            pid, created = self.store.upsert_problem(
+                title=title or strip_for_title(statement, 40),
+                statement=statement,
+                solution=solution or "",
+                answer=answer or "",
+                source="对话",
+                origin=self._origin_label(),
+                session_id=self.session_id,
+                message_id=self._problem_message_id,
+                kind=kind,
+                parent_id=parent_id,
+                difficulty=self._difficulty_value(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.view.add_error(f"存入题库失败：{exc}")
+            return None, False
+        if remember:
+            self._problem_saved_id = pid
+        if self.on_problem_saved:
+            self.on_problem_saved()
+        return pid, created
+
     def save_last_problem(self) -> None:
-        if not self._last_assistant or not self._last_question:
+        if not self._last_assistant:
             toast(self.winfo_toplevel(), "还没有可保存的解答")
             return
-        pid = self.store.add_problem(
-            title=strip_for_title(self._last_question, 40),
-            statement=self._last_question,
-            solution=self._last_assistant,
-            source="对话",
-            session_id=self.session_id,
-            difficulty=self.settings_provider().difficulty
-            if self.settings_provider().difficulty in ("基础", "进阶", "竞赛", "考研")
-            else "进阶",
+        statement = self._problem_statement or self._last_question
+        if not statement or is_placeholder(statement):
+            if not messagebox.askyesno(
+                "题面缺失",
+                "这道题没有识别到题面（可能是纯图片题）。\n用解答的第一行作为题面保存吗？",
+                parent=self,
+            ):
+                return
+            statement = strip_for_title(self._last_assistant, 80)
+            self._problem_statement = statement
+        pid, created = self._save_problem(statement=statement, solution=self._last_assistant)
+        if pid is None:
+            toast(self.winfo_toplevel(), "保存失败：请查看对话里的错误提示")
+            return
+        toast(
+            self.winfo_toplevel(),
+            "已存入题库（可在「题库」页补全题型与笔记）" if created
+            else "已更新题库中的同一道题（未重复录入）",
         )
-        self.on_problem_saved and self.on_problem_saved()
-        toast(self.winfo_toplevel(), "已存入题库（可在「题库」页补全题型与笔记）")
-        self.describe_problem_async(pid)
+        if created:
+            self.describe_problem_async(pid)
 
     def _auto_save_problem(self, answer: str) -> None:
-        # Avoid duplicates for the same question in the same session.
-        statement_key = (self._last_question or "").strip()[:80]
-        try:
-            recent = self.store.list_problems(limit=20)
-            for problem in recent:
-                if (problem.session_id == self.session_id
-                        and (problem.statement or "").strip()[:80] == statement_key):
-                    return
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            pid = self.store.add_problem(
-                title=strip_for_title(self._last_question, 40),
-                statement=self._last_question,
-                solution=answer,
-                source="对话",
-                session_id=self.session_id,
-                difficulty=self.settings_provider().difficulty
-                if self.settings_provider().difficulty in ("基础", "进阶", "竞赛", "考研")
-                else "进阶",
-            )
-            self.on_problem_saved and self.on_problem_saved()
+        statement = self._problem_statement
+        if not statement or is_placeholder(statement):
+            return
+        pid, created = self._save_problem(statement=statement, solution=answer)
+        if pid is None:
+            return
+        if created:
             self.describe_problem_async(pid)
             self.view.add_notice("（本题已自动存入题库，可在「题库」页完善题型标签）")
-        except Exception:  # noqa: BLE001
-            pass
+
+    def save_exercises(self) -> None:
+        """Split a 举一反三 answer into separate bank entries (v1.2.0)."""
+        items = parse_exercises(self._last_assistant or "")
+        if not items:
+            toast(self.winfo_toplevel(), "没有找到可拆分的练习题（先点「举一反三」生成）")
+            return
+        parent = self._problem_saved_id
+        if parent is None and self._problem_statement:
+            existing = self.store.find_problem_by_fingerprint(
+                problem_fingerprint(self._problem_statement)
+            )
+            parent = existing.id if existing else None
+        added = existing = 0
+        for item in items:
+            pid, created = self._save_problem(
+                statement=item["statement"],
+                solution=item.get("answer", ""),
+                answer=item.get("answer", ""),
+                kind="练习",
+                parent_id=parent,
+                title=strip_for_title(item["statement"], 40),
+                remember=False,
+            )
+            if pid is None:
+                continue
+            if created:
+                added += 1
+            else:
+                existing += 1
+        toast(
+            self.winfo_toplevel(),
+            f"已存入题库：新增 {added} 道练习" + (f"（已存在 {existing} 道）" if existing else ""),
+        )
 
     def describe_problem_async(self, problem_id: int) -> None:
         settings = self.settings_provider()

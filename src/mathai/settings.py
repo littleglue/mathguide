@@ -18,7 +18,7 @@ from .api import get_balance, ping
 from .config import (Settings, data_dir, db_path, mask_key, save_settings,
                      update_manifest_url)
 from .storage import Store
-from .ui import ScrollFrame, toast
+from .ui import AUTO_FONT, BODY_FONT_CHOICES, ScrollFrame, toast
 
 
 class SettingsPanel(ttk.Frame):
@@ -55,6 +55,18 @@ class SettingsPanel(ttk.Frame):
         self.balance_var = tk.StringVar(value="")
         ttk.Label(head, textvariable=self.balance_var, style="CardMuted.TLabel").pack(side="right", pady=(8, 0))
 
+        # The save button lives in a fixed footer: it is always reachable, no
+        # matter how long the settings page grows (v1.2.0).
+        footer = ttk.Frame(self, style="Card.TFrame", padding=(0, 8, 0, 0))
+        footer.pack(side="bottom", fill="x")
+        ttk.Label(
+            footer,
+            text="字体、字号、行距等外观设置保存后立即生效；API Key 只保存在本机。",
+            style="CardMuted.TLabel",
+        ).pack(side="left")
+        ttk.Button(footer, text="保存设置", style="Primary.TButton",
+                   command=self.save).pack(side="right")
+
         body = ScrollFrame(self)
         body.pack(fill="both", expand=True, pady=(8, 0))
         content = body.inner
@@ -76,7 +88,6 @@ class SettingsPanel(ttk.Frame):
         row.grid(row=6, column=0, columnspan=3, sticky="we", pady=(6, 0))
         ttk.Button(row, text="测试连接", command=self.test_connection).pack(side="left")
         ttk.Button(row, text="查询余额", command=self.query_balance).pack(side="left", padx=(8, 0))
-        ttk.Button(row, text="保存设置", style="Primary.TButton", command=self.save).pack(side="right")
         self.api_status = tk.StringVar(value="未配置 API Key 时无法生成回答；Key 只保存在本机，不会内置到程序里。")
         ttk.Label(api, textvariable=self.api_status, style="CardMuted.TLabel", wraplength=760).grid(
             row=7, column=0, columnspan=3, sticky="w", pady=(6, 0)
@@ -95,12 +106,15 @@ class SettingsPanel(ttk.Frame):
         self._spin(teach, 1, "温度（0~2，越大越发散）", "temperature", 0.0, 2.0, 0.1)
         self._spin(teach, 2, "单次最大 tokens", "max_tokens", 512, 32768, 512)
         self._spin(teach, 3, "请求超时（秒）", "timeout", 30, 900, 10)
-        self._spin(teach, 4, "字号", "font_size", 9, 22, 1)
-        self._check(teach, 5, "流式输出（边生成边显示）", "stream")
-        self._check(teach, 6, "提问后自动把题目存入题库（并自动标注题型）", "auto_save_problems")
-        self._check(teach, 7, "在回答下方显示引用来源", "show_source")
-        ttk.Label(teach, text="「先思路后解答」由内置提示词保证：首次回答只给方法与引导。",
-                  style="CardMuted.TLabel", wraplength=330).grid(row=8, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self._combo(teach, 4, "正文字体", "font_family", list(BODY_FONT_CHOICES))
+        self._spin(teach, 5, "字号", "font_size", 9, 22, 1)
+        self._spin(teach, 6, "行距（1.0~2.2）", "line_spacing", 1.0, 2.2, 0.1)
+        self._check(teach, 7, "流式输出（边生成边显示）", "stream")
+        self._check(teach, 8, "提问后自动把题目存入题库（并自动标注题型）", "auto_save_problems")
+        self._check(teach, 9, "在回答下方显示引用来源", "show_source")
+        ttk.Label(teach, text="「先思路后解答」由内置提示词保证：首次回答只给方法与引导。\n"
+                             "默认字体为衬线体（宋体 / Noto Serif SC），公式用 Cambria Math 居中显示。",
+                  style="CardMuted.TLabel", wraplength=330).grid(row=10, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         # ---------------- retrieval / OCR --------------------------------
         rag = ttk.LabelFrame(cols, text="资料库检索与扫描件 OCR", padding=10)
@@ -129,7 +143,7 @@ class SettingsPanel(ttk.Frame):
         ttk.Label(upd, textvariable=self.update_status_var, style="CardMuted.TLabel").grid(
             row=1, column=0, columnspan=3, sticky="w", pady=(2, 6)
         )
-        self._check(upd, 2, "启动时自动检查更新（24 小时一次）", "auto_check_updates")
+        self._check(upd, 2, "启动时检查更新（每次启动都检查）", "auto_check_updates")
         ttk.Label(upd, text="更新清单地址").grid(row=3, column=0, sticky="w", pady=3)
         self._vars["update_url"] = tk.StringVar()
         ttk.Entry(upd, textvariable=self._vars["update_url"], width=60).grid(
@@ -224,6 +238,8 @@ class SettingsPanel(ttk.Frame):
             "vision_model": s.vision_model, "image_ocr": s.image_ocr,
             "temperature": str(s.temperature), "max_tokens": str(s.max_tokens),
             "timeout": str(s.timeout), "font_size": str(s.font_size),
+            "font_family": s.font_family or AUTO_FONT,
+            "line_spacing": str(s.line_spacing),
             "difficulty": s.difficulty, "retrieve_top_k": str(s.retrieve_top_k),
             "retrieve_max_chars": str(s.retrieve_max_chars), "chunk_size": str(s.chunk_size),
             "chunk_overlap": str(s.chunk_overlap), "ocr_dpi": str(s.ocr_dpi),
@@ -288,12 +304,17 @@ class SettingsPanel(ttk.Frame):
         s.model = str(value("model", s.model)).strip()
         s.vision_model = str(value("vision_model", s.vision_model)).strip()
         s.image_ocr = bool(value("image_ocr", s.image_ocr))
-        for key in ("temperature", "max_tokens", "timeout", "font_size", "retrieve_top_k",
-                    "retrieve_max_chars", "chunk_size", "chunk_overlap", "ocr_dpi", "ocr_max_pages"):
+        for key in ("temperature", "max_tokens", "timeout", "font_size", "line_spacing",
+                    "retrieve_top_k", "retrieve_max_chars", "chunk_size", "chunk_overlap",
+                    "ocr_dpi", "ocr_max_pages"):
             try:
                 setattr(s, key, type(getattr(s, key))(float(value(key, getattr(s, key)))))
             except (TypeError, ValueError):
                 pass
+        s.font_family = str(value("font_family", ""))
+        if s.font_family == AUTO_FONT:
+            s.font_family = ""
+        s.math_family = ""
         s.difficulty = str(value("difficulty", s.difficulty))
         for key in ("stream", "auto_save_problems", "show_source", "retrieve_enabled", "ocr_scanned_pdf"):
             setattr(s, key, bool(value(key, getattr(s, key))))
@@ -305,7 +326,7 @@ class SettingsPanel(ttk.Frame):
     def save(self) -> None:
         new = self.collect()
         for key, val in self.settings_obj.to_dict().items():
-            if key in ("window_geometry", "last_tab", "last_session_id"):
+            if key in ("window_geometry", "last_tab", "last_session_id", "chat_sash"):
                 setattr(new, key, val)
         self.settings_obj = new
         save_settings(new)

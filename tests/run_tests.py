@@ -13,6 +13,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+# Never touch the real %APPDATA%\MathGuide from the test suite.
+os.environ["MATHGUIDE_DATA"] = tempfile.mkdtemp(prefix="mathguide-tests-")
+
 PASS = 0
 FAIL = 0
 FAILURES: list[str] = []
@@ -30,17 +33,17 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 
 def test_render() -> None:
-    from mathai.render import latex_to_unicode, markdown_to_spans
+    from mathai.render import display_formulas, latex_to_unicode, markdown_to_spans
 
     cases = [
         (r"$\frac{a}{b}$", "a/b"),
         (r"$x^{2} + y_{1}$", "x² + y₁"),
-        (r"$\int_0^1 x^2\,dx = \frac{1}{3}$", "∫₀¹ x² dx = 1/3"),
+        (r"$\int_0^1 x^2\,dx = \frac{1}{3}$", "∫₀¹ x² dx=1/3"),
         (r"$\sqrt{x^2+1}$", "√(x²+1)"),
-        (r"$\alpha \leq \beta \Rightarrow \gamma$", "α ≤ β ⇒ γ"),
-        (r"$\lim_{n\to\infty} a_n = 0$", "lim_(n→∞) aₙ = 0"),
+        (r"$\alpha \leq \beta \Rightarrow \gamma$", "α≤β⇒γ"),
+        (r"$\lim_{n\to\infty} a_n = 0$", "lim_{n→∞} aₙ=0"),
         (r"$\mathbb{R}^n$", "ℝⁿ"),
-        (r"$f'(x) = \frac{f(b)-f(a)}{b-a}$", "f′(x) = (f(b)-f(a))/(b-a)"),
+        (r"$f'(x) = \frac{f(b)-f(a)}{b-a}$", "f′(x)=(f(b)-f(a))/(b-a)"),
         (r"$$\int_a^b f(x)\,dx$$", "∫ₐᵇ f(x) dx"),
     ]
     for src, expected_part in cases:
@@ -54,10 +57,51 @@ def test_render() -> None:
     bold = latex_to_unicode("**定理** 与 $e^{i\\pi}$")
     check("render bold text", "定理" in bold and "e" in bold and "π" in bold)
     check("render no raw frac", "\\frac" not in latex_to_unicode(r"$\frac{1}{2}$"))
-    spans = markdown_to_spans("## 一、思路\n**关键**：设 $g(x)=f(x)-\\frac{x}{2}$")
-    styles = {s for _, s in spans}
+
+    # v1.2.0: display math becomes its own centred span.
+    spans = markdown_to_spans("见 $$a=b$$ 式")
+    styles = {style for _, style in spans}
+    check("spans display math", "math" in styles, str(spans))
+    check("spans math centred text", any(t.strip() == "a=b" and s == "math" for t, s in spans))
+    check("display_formulas", display_formulas("$$x^2$$") == ["x²"], display_formulas("$$x^2$$"))
+
+    statement_spans = markdown_to_spans("题面：求 $x$ 的值。\n\n## 一、考点")
+    check("spans statement", any(s == "stmt" for _, s in statement_spans), str(statement_spans))
+    heading_spans = markdown_to_spans("## 一、思路\n**关键**：设 $g(x)=f(x)-\\frac{x}{2}$")
+    styles = {s for _, s in heading_spans}
     check("spans styles", {"h2", "bold"} <= styles, str(styles))
-    check("spans no latex", all("\\frac" not in t for t, _ in spans))
+    check("spans no latex", all("\\frac" not in t for t, _ in heading_spans))
+
+
+def test_latex_math() -> None:
+    from mathai.latexmath import render_math
+
+    # The exact formula from the bug report: ``\\bigcap`` used to leak as a
+    # bare command name and the subscript as ``_(n≥ 1)``.
+    out = render_math(r"\bigcap_{n\ge 1}W_n=\bigcap_{n\ge 1}L_n=\{x\}")
+    check("latex bigcap glyph", "⋂" in out, out)
+    check("latex no command leak", "bigcap" not in out and "\\" not in out, out)
+    check("latex no paren subscript", "_(" not in out, out)
+
+    check("latex not-in", render_math(r"x \not\in A") == "x∉A", render_math(r"x \not\in A"))
+    check("latex not-leq", "≰" in render_math(r"x \not\le 0"), render_math(r"x \not\le 0"))
+    check("latex operatorname star", "*" not in render_math(r"\operatorname*{arg\,max}_{x} f(x)"))
+    check("latex overset", "=" in render_math(r"\overset{n\to\infty}{=}"), render_math(r"\overset{n\to\infty}{=}"))
+    check("latex bigcup", "⋃" in render_math(r"\bigcup_{i\in I} A_i"))
+
+    corpus = [
+        r"\alpha\beta\gamma\Delta\Omega", r"\frac{a}{b}", r"\sqrt[3]{x}",
+        r"\sum_{k=1}^{n} k^2", r"\prod_{i=1}^{n} a_i", r"\int_0^1 f(x)\,dx",
+        r"\lim_{x\to 0}\frac{\sin x}{x}", r"\left[\frac{1}{2}\right]", r"\begin{cases}x&x>0\\-x&x<0\end{cases}",
+        r"\overline{z}", r"\vec{v}", r"\mathbb{R}", r"\operatorname{rank} A",
+        r"A^{\mathsf{T}}", r"\log_2 n", r"\exp(x)", r"\partial_z f",
+        r"\nabla f", r"\oint_C", r"\iint_D", r"\iiint_\Omega",
+        r"\forall \varepsilon>0", r"\exists \delta", r"a\equiv b\pmod{n}",
+        r"x_1,x_2,\ldots,x_n", r"\binom{n}{k}", r"\Big(\frac{a}{b}\Big)",
+        r"\xrightarrow{f}", r"\overset{def}{=}", r"\not\equiv", r"\square",
+    ]
+    leaks = [c for c in corpus if "\\" in render_math(c)]
+    check("latex corpus no backslash", not leaks, str(leaks))
 
 
 def test_chunking() -> None:
@@ -244,6 +288,20 @@ def test_prompts() -> None:
     up = prompts.build_user_prompt("求极限", mode="approach")
     check("user prompt", "求极限" in up and "思路" in up)
 
+    # v1.2.0: the echoed statement rule + machine-readable quiz format.
+    check("statement rule in approach", "题面：" in sp)
+    check("statement rule in chat", "题面：" in prompts.build_system_prompt(mode="chat"))
+    check("no statement rule in quiz", "固定格式：先重述题面" not in prompts.build_system_prompt(mode="quiz"))
+    check("vision statement rule", "题面：" in prompts.build_vision_system_prompt(mode="approach"))
+    quiz = prompts.build_system_prompt(mode="quiz")
+    check("quiz format", "### 练习" in quiz and "题面：" in quiz and "提示：" in quiz)
+    check("bank prompt", "数学题库" in prompts.bank_system_prompt(
+        type("P", (), {"title": "t", "statement": "s", "answer": "", "solution": "",
+                       "note": "", "category": "", "ptype": "", "kind": "原题"})()))
+    check("split prompt", "JSON" in prompts.split_problems_prompt("题目"))
+    check("statement fix prompt", "题面：" in prompts.statement_fix_prompt("x"))
+    check("solution prompt", "完整解答" in prompts.bank_solution_prompt("x"))
+
 
 def test_config() -> None:
     from mathai.config import Settings
@@ -251,6 +309,135 @@ def test_config() -> None:
     s = Settings.from_dict({"temperature": "a", "retrieve_top_k": 999, "chunk_assistant": 1})
     check("config clamp", s.retrieve_top_k == 20 and 0 <= s.temperature <= 2)
     check("config defaults", s.model and s.base_url.startswith("http"))
+    check("config auto update default", s.auto_check_updates is True)
+
+    t = Settings.from_dict({"font_size": 99, "line_spacing": 9, "chat_sash": -5,
+                            "font_family": " 宋体 "})
+    check("config font clamps", t.font_size == 22 and t.line_spacing == 2.2 and t.chat_sash == 0)
+    check("config font family", t.font_family == "宋体")
+    check("config line spacing default", Settings().line_spacing == 1.6)
+
+
+def test_statements() -> None:
+    from mathai.statements import (block_to_fields, is_placeholder, parse_exercises,
+                                   parse_json_array, parse_json_object, problem_fingerprint,
+                                   split_problem_blocks, statement_from, strip_statement)
+
+    answer = "题面：求 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$ 的值。\n\n## 一、思路\n略"
+    check("statement from answer", statement_from(answer).startswith("求"), statement_from(answer))
+    check("statement bold form", statement_from("**题面**：设 $a>0$。") == "设 $a>0$。")
+    check("statement absent", statement_from("这道题没有题面行") == "")
+    statement, rest = strip_statement(answer)
+    check("strip statement", statement.startswith("求") and "题面：" not in rest and "## 一" in rest)
+    check("placeholder", is_placeholder("（图片题目）") and not is_placeholder("求 $x$"))
+
+    fp1 = problem_fingerprint("求极限 $\\lim_{n\\to\\infty} a_n$ 的值")
+    fp2 = problem_fingerprint("求 极限：$\\lim_{n \\to \\infty} a_n$ 的值。")
+    check("fingerprint tolerant", bool(fp1) and fp1 == fp2, f"{fp1}/{fp2}")
+    check("fingerprint distinct",
+          fp1 != problem_fingerprint("证明 $\\sqrt{2}$ 是无理数，用反证法完成。"))
+    check("fingerprint short empty", problem_fingerprint("求极限") == "")
+
+    quiz = (
+        "## 一、同型巩固题\n### 练习 1（基础）\n"
+        "题面：求 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$\n提示：用重要极限\n"
+        "### 练习 2（进阶）\n题面：求 $\\lim_{x\\to\\infty}(1+1/x)^x$\n提示：凑 e\n"
+        "## 四、答案与解析\n### 练习 1 答案\n答案：1\n### 练习 2 答案\n答案：e\n"
+    )
+    items = parse_exercises(quiz)
+    check("exercises count", len(items) == 2, str(items))
+    check("exercises statement", items and items[0]["statement"].startswith("求"))
+    check("exercises hint", items and items[0]["hint"] == "用重要极限", str(items[:1]))
+    check("exercises answer", len(items) == 2 and items[1]["answer"].strip() == "e",
+          str([i["answer"] for i in items]))
+    short_quiz = (
+        "### 练习 1（基础）\n题面：求 $1+1$。\n提示：算术\n"
+        "## 答案与解析\n### 练习 1 答案\n答案：2\n"
+    )
+    check("exercises short math", len(parse_exercises(short_quiz)) == 1,
+          str(parse_exercises(short_quiz)))
+
+    blocks = split_problem_blocks("题一：求 $1+1$ 的值。\n\n---\n\n题二：求 $2+2$ 的值。")
+    check("split blocks", len(blocks) == 2, str(blocks))
+    dup = split_problem_blocks("同一题：求 $1+1$ 的值。\n\n---\n\n同一题：求 $1+1$ 的值。")
+    check("split dedupe", len(dup) == 1, str(dup))
+    fields = block_to_fields("标题：极限\n求 $x\\to0$ 的极限\n答案：0")
+    check("block fields", fields["title"] == "极限" and fields["answer"] == "0", str(fields))
+
+    check("json object", parse_json_object('```json\n{"a": 1}\n```') == {"a": 1})
+    check("json array", parse_json_array('[{"statement": "x"}]')[0]["statement"] == "x")
+    check("json bad", parse_json_object("not json") is None)
+
+
+def test_problem_bank() -> None:
+    from mathai.storage import Store
+
+    tmp = tempfile.mkdtemp()
+    store = Store(Path(tmp) / "bank.db")
+    try:
+        version = store._conn().execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+        check("schema v2", version == "2", version)
+
+        statement = "求 $\\lim_{x\\to 0}\\frac{\\sin x}{x}$ 的值。"
+        pid, created = store.upsert_problem(title="极限", statement=statement, solution="第一版")
+        check("upsert creates", pid > 0 and created)
+        pid2, created2 = store.upsert_problem(title="极限", statement=statement, solution="第二版")
+        check("upsert dedupes", pid2 == pid and not created2, f"{pid}/{pid2}")
+        check("upsert updates solution", store.get_problem(pid).solution == "第二版")
+
+        short1, _ = store.upsert_problem(title="短", statement="求极限")
+        short2, _ = store.upsert_problem(title="短", statement="求极限")
+        check("short not merged", short1 != short2)
+
+        store.add_problem(title="重复", statement=statement)
+        check("add fingerprints", bool(store.get_problem(pid).fingerprint))
+        removed = store.merge_duplicate_problems()
+        check("merge duplicates", removed == 1, str(removed))
+        hits = [p for p in store.list_problems(keyword="sin")]
+        check("merge keeps one", len(hits) == 1 and hits[0].id == pid, str([p.id for p in hits]))
+
+        parent, _ = store.upsert_problem(title="原题", statement="证明 $\\sqrt{3}$ 是无理数，使用反证法。")
+        child, _ = store.upsert_problem(
+            title="变式", statement="证明 $\\sqrt{5}$ 是无理数，使用反证法。",
+            kind="变式", parent_id=parent,
+        )
+        check("variant kind", store.get_problem(child).kind == "变式")
+        check("variant parent", store.get_problem(child).parent_id == parent)
+        check("children list", [p.id for p in store.list_problems(parent_id=parent)] == [child])
+        check("kind filter", all(p.kind == "变式" for p in store.list_problems(kind="变式")))
+
+        session = store.create_session("来源索引测试")
+        store.add_message(session.id, "user", "这道题的来源消息")
+        message = store.add_message(session.id, "assistant", "题面：证明 $\\sqrt{7}$ 是无理数。",
+                                    mode="solve")
+        src_id, _ = store.upsert_problem(
+            title="来源", statement="证明 $\\sqrt{7}$ 是无理数，使用反证法。",
+            session_id=session.id, message_id=message.id, origin="对话 #1",
+        )
+        info = store.problem_source(store.get_problem(src_id))
+        check("source session title", info["session_title"] == "来源索引测试", str(info))
+        check("source message id", info["message_id"] == message.id)
+        check("source filter", all(p.source == "对话" for p in store.list_problems(source="对话")))
+
+        found = [s.title for s, _hits in store.search_sessions("来源消息")]
+        check("session search by content", found == ["来源索引测试"], str(found))
+        check("session search title",
+              any(s.title == "来源索引测试" for s, _ in store.search_sessions("来源索引")))
+        check("session search miss", store.search_sessions("不存在的关键词") == [])
+
+        added, existing = store.import_blocks(
+            [statement, "证明 $\\sqrt{11}$ 是无理数，用反证法完成。"], origin="错题本.md"
+        )
+        check("import blocks", (added, existing) == (1, 1), f"{added}/{existing}")
+        check("import origin", any("错题本" in (p.origin or "") for p in store.list_problems()))
+        md = store.export_problems_markdown()
+        check("export has kind", "原题" in md or "变式" in md)
+    finally:
+        store.close()
+        import shutil
+
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_updater() -> None:
@@ -345,6 +532,16 @@ def test_updater() -> None:
             except updater.UpdateError:
                 check("check bad json raises", True)
 
+            # v1.2.0: the startup check must ignore the 24 h cache.
+            updater.save_state(
+                updater.UpdateState(checked_at=time.time(),
+                                    latest={"version": "9.9.9", "url": f"{base}/app.exe"})
+            )
+            cached = updater.check_for_update(f"{base}/same.json", current="1.1.0")
+            check("update cache used", cached is not None and cached.version == "9.9.9", repr(cached))
+            forced = updater.check_for_update(f"{base}/same.json", current="1.1.0", force=True)
+            check("startup check bypasses cache", forced is None, repr(forced))
+
             dest = Path(tempfile.mkdtemp()) / f"installer-{time.time_ns()}.exe"
             seen: list[tuple[int, int]] = []
             got = updater.download_update(info, dest=dest, progress=lambda a, b: seen.append((a, b)))
@@ -391,6 +588,9 @@ def test_updater() -> None:
 def main() -> int:
     tests = [
         ("render", test_render),
+        ("latex math", test_latex_math),
+        ("statements", test_statements),
+        ("problem bank", test_problem_bank),
         ("chunking", test_chunking),
         ("store+retrieval", test_store_and_retrieval),
         ("text extractors", test_text_extractors),

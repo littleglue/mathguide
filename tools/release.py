@@ -519,6 +519,30 @@ def _looks_like_pat(token: str) -> bool:
     return token.startswith(("ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"))
 
 
+# Windows PowerShell 5.1 mangles UTF-8 Chinese that it passes on the command
+# line (``-Notes "中文"``) into mojibake. Refuse to publish such a manifest.
+MOJIBAKE_MARKERS = ("鏁板", "鍔", "鈥", "锛?", "\ufffd")
+
+
+def looks_mojibake(text: str) -> bool:
+    return any(marker in (text or "") for marker in MOJIBAKE_MARKERS)
+
+
+def load_notes(args: argparse.Namespace) -> str:
+    """Release notes from ``--notes`` or ``--notes-file`` (UTF-8)."""
+    inline = (getattr(args, "notes", "") or "").strip()
+    path = (getattr(args, "notes_file", "") or "").strip()
+    if path:
+        file = Path(path)
+        if not file.is_file():
+            raise SystemExit(f"找不到发布说明文件：{path}")
+        text = file.read_text(encoding="utf-8-sig").strip()
+        if inline:
+            text = inline + "\n\n" + text
+        return text
+    return inline
+
+
 def prompt_token(args: argparse.Namespace) -> str:
     if getattr(args, "token_env", ""):
         token = os.environ.get(args.token_env, "").strip()
@@ -587,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default="", help="owner/name，默认使用 token 对应账号 + mathguide")
     parser.add_argument("--bump", default="", help="发布前把版本号改成这个值，如 1.2.0")
     parser.add_argument("--notes", default="", help="Release 说明（默认自动生成）")
+    parser.add_argument("--notes-file", default="", help="从 UTF-8 文本文件读取 Release 说明（推荐 docs/CHANGELOG.md）")
     parser.add_argument("--dry-run", action="store_true", help="只检查 + 构建，不上传")
     parser.add_argument("--skip-source", action="store_true", help="不发布源码，只发 Release")
     parser.add_argument("--skip-build", action="store_true", help="复用 dist 下已有 exe")
@@ -664,12 +689,17 @@ def main(argv: list[str] | None = None) -> int:
     tag = f"v{version}"
     asset_url = (f"https://github.com/{owner}/{name}/releases/download/{tag}/"
                  f"{urllib.parse.quote(EXE_NAME)}")
-    notes = args.notes or (
+    notes = load_notes(args) or (
         f"AI 数学助手 v{version}\n\n"
         f"- 构建时间：{time.strftime('%Y-%m-%d %H:%M')}\n"
         f"- SHA256：{digest}\n"
-        f"- 自动更新：客户端启动时检查此 Release，校验通过后替换程序本体。"
+        f"- 自动更新：客户端每次启动检查此 Release，校验通过后替换程序本体。"
     )
+    if looks_mojibake(notes):
+        raise SystemExit(
+            "发布说明看起来是乱码（编码错误），已中止发布。\n"
+            "请改用 --notes-file docs/CHANGELOG.md（UTF-8），不要用 PowerShell 参数传中文。"
+        )
     manifest = build_manifest(version, exe, asset_url, notes, prerelease=args.prerelease)
     DIST.mkdir(parents=True, exist_ok=True)
     manifest_path = DIST / "latest.json"

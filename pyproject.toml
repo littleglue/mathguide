@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mathguide"
-version = "1.1.0"
+version = "1.2.0"
 description = "AI 数学助手：先思路后解答、本地图书资料库、个人题库"
 requires-python = ">=3.10"
 dependencies = [
